@@ -74,17 +74,21 @@ test("the spinner verb follows a theme switch on the same theme proxy", async ()
 	assert.ok(spinnerFrame().includes(`${themeModule.theme.getFgAnsi("accent")}·`));
 });
 
-test("the spinner glyph and verb use Claude orange with adaptive colors off", async () => {
-	const orange = "\x1b[38;2;215;119;87m";
+test("the spinner glyph and verb use dark/light Claude orange with adaptive colors off", async () => {
+	const fixedOrange: Record<string, string> = {
+		dark: "\x1b[38;2;215;119;87m",
+		light: "\x1b[38;2;190;84;46m",
+	};
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ themeAdaptive: false }));
 	const bustKey = Symbol.for("pi-claude-style-tools:spinner-settings-bust");
 	(globalThis as any)[bustKey] = ((globalThis as any)[bustKey] ?? 0) + 1;
 	for (const name of ["dark", "light"]) {
+		const expected = fixedOrange[name];
 		themeModule.setTheme(name, false);
 		await fire("turn_start");
-		assert.equal(verbColor(), orange);
+		assert.equal(verbColor(), expected);
 		const frame = spinnerFrame();
-		assert.ok(frame.includes(`${orange}·`), JSON.stringify(frame));
+		assert.ok(frame.includes(`${expected}·`), JSON.stringify(frame));
 	}
 
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ themeAdaptive: true }));

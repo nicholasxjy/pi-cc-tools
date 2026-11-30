@@ -90,13 +90,37 @@ function themeAdaptiveEnabled(cwd = activeSettingsCwd || process.cwd()): boolean
 	return readSpinnerSettings(cwd).adaptive;
 }
 
-// Original Claude-style values restored when the user turns adaptive off.
-const _DEFAULT_CLAUDE_ORANGE = "\x1b[38;2;215;119;87m";
-const _DEFAULT_STATUS_DIM = "\x1b[38;2;153;153;153m";
+// Fixed Claude-style palettes for dark and light modes when themeAdaptive=false.
+const _DEFAULT_DARK_ORANGE = "\x1b[38;2;215;119;87m";
+const _DEFAULT_DARK_STATUS_DIM = "\x1b[38;2;142;142;146m";
+const _DEFAULT_LIGHT_ORANGE = "\x1b[38;2;190;84;46m";
+const _DEFAULT_LIGHT_STATUS_DIM = "\x1b[38;2;112;114;120m";
 
 let _themeColorsLastAdaptive: boolean | null = null;
 let _themeColorsLastVerbKey: string | null = null;
 let _themeColorsLastStatusKey: string | null = null;
+let _lastLightMode = false;
+
+function isLightTheme(theme: any): boolean {
+	try {
+		if (theme?.appearance === "light") return true;
+		if (theme?.appearance === "dark") return false;
+		if (typeof theme?.name === "string" && theme.name.toLowerCase().includes("light")) return true;
+		for (const key of ["toolSuccessBg", "userMessageBg"]) {
+			const ansi = theme?.getBgAnsi?.(key);
+			const m = typeof ansi === "string" ? /\x1b\[48;2;(\d+);(\d+);(\d+)m/.exec(ansi) : null;
+			if (m) {
+				const lum = 0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3];
+				return lum > 165;
+			}
+		}
+	} catch { /* ignore */ }
+	return false;
+}
+
+function currentFixedOrange(): string {
+	return _lastLightMode ? _DEFAULT_LIGHT_ORANGE : _DEFAULT_DARK_ORANGE;
+}
 
 function resolveThemeColor(theme: any, key: string, fallbackKey: string): string | null {
 	if (!theme || typeof theme.getFgAnsi !== "function") return null;
@@ -116,19 +140,22 @@ function resolveThemeColor(theme: any, key: string, fallbackKey: string): string
 function applyThemeColors(theme: any, cwd?: string): void {
 	if (cwd) activeSettingsCwd = cwd;
 	const { adaptive, verbColor, statusColor } = readSpinnerSettings(cwd || activeSettingsCwd || process.cwd());
+	const light = theme ? isLightTheme(theme) : _lastLightMode;
 
-	// Respond to runtime toggles (themeAdaptive or spinner color key changes)
+	// Respond to runtime toggles (themeAdaptive, light/dark, or spinner color keys)
 	// without restarting pi.
 	const settingsChanged = _themeColorsLastAdaptive !== adaptive
 		|| _themeColorsLastVerbKey !== verbColor
-		|| _themeColorsLastStatusKey !== statusColor;
+		|| _themeColorsLastStatusKey !== statusColor
+		|| _lastLightMode !== light;
+	_lastLightMode = light;
 	if (settingsChanged) {
 		_themeColorsLastAdaptive = adaptive;
 		_themeColorsLastVerbKey = verbColor;
 		_themeColorsLastStatusKey = statusColor;
 		if (!adaptive) {
-			CLAUDE_ORANGE = _DEFAULT_CLAUDE_ORANGE;
-			STATUS_DIM = _DEFAULT_STATUS_DIM;
+			CLAUDE_ORANGE = light ? _DEFAULT_LIGHT_ORANGE : _DEFAULT_DARK_ORANGE;
+			STATUS_DIM = light ? _DEFAULT_LIGHT_STATUS_DIM : _DEFAULT_DARK_STATUS_DIM;
 		}
 	}
 
@@ -184,7 +211,7 @@ function stopLoaderIfUiStopped(loader: any): boolean {
 	const message = typeof this.message === "string" && RAW_ANSI_RE.test(this.message)
 		? this.message
 		: this.messageColorFn(this.message);
-	const spinner = themeAdaptiveEnabled(activeSettingsCwd) ? this.spinnerColorFn(frame) : `${_DEFAULT_CLAUDE_ORANGE}${frame}${RESET}`;
+	const spinner = themeAdaptiveEnabled(activeSettingsCwd) ? this.spinnerColorFn(frame) : `${currentFixedOrange()}${frame}${RESET}`;
 	const nextText = `${spinner} ${message}`;
 	if ((this as any)[LOADER_LAST_TEXT] === nextText) return;
 	(this as any)[LOADER_LAST_TEXT] = nextText;

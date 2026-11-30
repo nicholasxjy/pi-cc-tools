@@ -123,9 +123,9 @@ function check(name, fn) {
 	}
 }
 
-check("box and gutters render on screen", () => {
+check("rail and gutters render on screen", () => {
 	const text = screen().join("\n");
-	assert.match(text, /╭· ts/);
+	assert.match(text, /│ ts/);
 	assert.match(text, /│ {3}const a = 1;/);
 	assert.match(text, / ● Here is a paragraph/);
 	assert.match(text, / ❯ Please fix/);
@@ -178,17 +178,16 @@ check("selection starting mid-line keeps only the selected code", () => {
 	assert.equal(result.copied, "go(); // │ stays");
 });
 
-check("selection ending inside the right border stops at the code", () => {
+check("selection ending at end of code row keeps only the code", () => {
 	const row = rowOf("const a = 1;");
-	const border = screen()[row].lastIndexOf("│");
-	const result = drag({ x: colOf(row, "const"), y: row }, { x: border, y: row });
+	const result = drag({ x: colOf(row, "const"), y: row }, { x: COLUMNS - 1, y: row });
 	assert.equal(result.copied, "const a = 1;");
 });
 
 check("decoration-only selection still copies what is on screen", () => {
-	const row = rowOf("╭· ts");
+	const row = rowOf("│ ts");
 	const result = drag({ x: 0, y: row }, { x: COLUMNS - 1, y: row });
-	assert.ok(result.copied?.includes("╭· ts"), JSON.stringify(result.copied));
+	assert.ok(result.copied?.includes("│ ts"), JSON.stringify(result.copied));
 });
 
 check("expanded thinking copies without ∴, label, or box", () => {

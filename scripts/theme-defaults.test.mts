@@ -141,16 +141,19 @@ function connectorColors(themeName: string): Array<{ r: number; g: number; b: nu
 	return [...out.matchAll(/\x1b\[38;2;(\d+);(\d+);(\d+)m[├└]/g)].map((m) => ({ r: +m[1], g: +m[2], b: +m[3] }));
 }
 
-test("branch connectors are a faint mark on dark and light themes", () => {
+test("branch connectors are a faint hairline mark on dark and light themes", () => {
 	const dark = connectorColors("dark");
 	assert.ok(dark.length > 0, "connectors rendered");
-	for (const c of dark) assert.deepEqual(c, { r: 72, g: 72, b: 72 });
+	for (const c of dark) {
+		const ratio = contrastRatio(c, { r: 22, g: 22, b: 22 });
+		assert.ok(Math.abs(ratio - 1.85) < 0.06, `~1.85:1 on dark fallback, got ${ratio.toFixed(2)}`);
+	}
 
 	const light = connectorColors("light");
 	assert.ok(light.length > 0, "connectors rendered");
 	for (const c of light) {
-		const ratio = contrastRatio(c, { r: 255, g: 255, b: 255 });
-		assert.ok(Math.abs(ratio - 2) < 0.05, `2:1 on white, got ${ratio.toFixed(2)}`);
+		const ratio = contrastRatio(c, { r: 250, g: 250, b: 248 });
+		assert.ok(Math.abs(ratio - 1.7) < 0.06, `~1.7:1 on light fallback, got ${ratio.toFixed(2)}`);
 	}
 });
 

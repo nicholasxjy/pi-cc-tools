@@ -56,6 +56,34 @@ export function blendForContrast(background: Rgb, foreground: Rgb, ratio: number
 	return mixRgb(background, foreground, hi);
 }
 
+/**
+ * Shift `color` toward `foreground` by `amount` (brighter on dark themes, darker
+ * on light themes) so hover/emphasis always gains contrast against the surface.
+ */
+export function emphasizeRgb(color: Rgb, foreground: Rgb, amount = 0.42): Rgb {
+	return mixRgb(color, foreground, Math.max(0, Math.min(1, amount)));
+}
+
+/**
+ * Soften a semantic accent (e.g. completed-tool green) by mixing it toward
+ * `background` while guaranteeing at least `minContrast` when the full accent
+ * meets it. Keeps completed indicators calm without sacrificing legibility.
+ */
+export function softenSemanticRgb(accent: Rgb, background: Rgb, mixRatio: number, minContrast = 3.0): Rgb {
+	const clamped = Math.max(0, Math.min(1, mixRatio));
+	const candidate = mixRgb(background, accent, clamped);
+	if (contrastRatio(background, candidate) >= minContrast) return candidate;
+	if (contrastRatio(background, accent) < minContrast) return accent;
+	let lo = clamped;
+	let hi = 1;
+	for (let i = 0; i < 16; i++) {
+		const mid = (lo + hi) / 2;
+		if (contrastRatio(background, mixRgb(background, accent, mid)) < minContrast) lo = mid;
+		else hi = mid;
+	}
+	return mixRgb(background, accent, hi);
+}
+
 /** Pi Color value ({ kind: "rgb" | "oklch" | "indexed", ... }) to RGB. */
 function colorValueToRgb(color: any): Rgb | null {
 	if (!color || typeof color !== "object") return null;

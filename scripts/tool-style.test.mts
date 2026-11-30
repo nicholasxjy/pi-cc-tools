@@ -306,10 +306,16 @@ test("the ctrl+o hint is in parentheses, and never nested inside another pair", 
 	}
 });
 
+const { contrastRatio } = await import("../extensions/theme-colors.ts");
+const parseRgb = (ansi: string) => {
+	const m = /\x1b\[38;2;(\d+);(\d+);(\d+)m/.exec(ansi);
+	return m ? { r: +m[1], g: +m[2], b: +m[3] } : null;
+};
+
 for (const adaptive of [false, true]) {
 	for (const themeName of ["dark", "light"]) {
 		for (const status of ["success", "error", "idle", "pending", "agent"] as const) {
-			test(`${status} tool dots use ${adaptive ? "theme" : "Claude"} colors on ${themeName}`, async () => {
+			test(`${status} tool dots use ${adaptive ? "3-tier theme" : "dual Claude"} colors on ${themeName}`, async () => {
 				themes.setTheme(themeName, false);
 				await commands.get("cc-theme").handler(adaptive ? "on" : "off", {
 					hasUI: true, ui: { theme: themes.theme, notify() {} },
@@ -325,11 +331,46 @@ for (const adaptive of [false, true]) {
 					} else if (status !== "idle") {
 						row.markExecutionStarted();
 					}
-					const key = status === "error" ? "error" : status === "idle" ? "dim" : "success";
-					const color = adaptive ? themes.theme.getFgAnsi(key)
-						: key === "error" ? "\x1b[31m" : key === "dim" ? "\x1b[90m" : "\x1b[32m";
 					const header = row.render(100).find((line: string) => line.includes("●")) ?? "";
-					assert.ok(header.includes(`${color}\x1b[1m●`), JSON.stringify(header));
+					const surface = themeName === "light" ? { r: 250, g: 250, b: 248 } : { r: 22, g: 22, b: 22 };
+					if (!adaptive) {
+						const fixed: Record<string, Record<string, string>> = {
+							dark: {
+								pending: "\x1b[38;2;215;119;87m",
+								agent: "\x1b[38;2;215;119;87m",
+								success: "\x1b[38;2;106;168;122m",
+								error: "\x1b[38;2;228;102;108m",
+								idle: "\x1b[38;2;120;122;128m",
+							},
+							light: {
+								pending: "\x1b[38;2;190;84;46m",
+								agent: "\x1b[38;2;190;84;46m",
+								success: "\x1b[38;2;54;134;84m",
+								error: "\x1b[38;2;198;48;56m",
+								idle: "\x1b[38;2;138;140;146m",
+							},
+						};
+						assert.ok(header.includes(`${fixed[themeName][status]}\x1b[1m●`), JSON.stringify(header));
+					} else if (status === "error") {
+						assert.ok(header.includes(`${themes.theme.getFgAnsi("error")}\x1b[1m●`), JSON.stringify(header));
+					} else if (status === "pending" || status === "agent") {
+						assert.ok(header.includes(`${themes.theme.getFgAnsi("accent")}\x1b[1m●`), JSON.stringify(header));
+					} else {
+						const dotMatch = /(\x1b\[38;2;\d+;\d+;\d+m)\x1b\[1m●/.exec(header);
+						assert.ok(dotMatch, JSON.stringify(header));
+						const dotRgb = parseRgb(dotMatch[1]);
+						assert.ok(dotRgb);
+						if (status === "success") {
+							assert.ok(contrastRatio(dotRgb, surface) >= 3.0, `softened success stays readable: ${contrastRatio(dotRgb, surface)}`);
+							const rawSuccess = parseRgb(themes.theme.getFgAnsi("success"));
+							if (rawSuccess) {
+								assert.ok(contrastRatio(dotRgb, surface) <= contrastRatio(rawSuccess, surface) + 0.05);
+							}
+						} else {
+							const target = themeName === "light" ? 2.8 : 2.65;
+							assert.ok(Math.abs(contrastRatio(dotRgb, surface) - target) < 0.15, `idle dot uses meta contrast: ${contrastRatio(dotRgb, surface)}`);
+						}
+					}
 				} finally {
 					for (const handler of handlers.get("agent_end") ?? []) await handler({}, { ui: {}, hasUI: false });
 				}

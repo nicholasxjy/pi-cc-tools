@@ -104,11 +104,13 @@ import { detectBashFileEdit, type BashFileEdit } from "./bash-file-edit";
 import { getUserSettingsPath } from "./settings-path";
 import {
 	blendForContrast,
+	emphasizeRgb,
 	mixRgb as mixThemeRgb,
 	rgbBgAnsi,
 	rgbFgAnsi,
 	rgbToHex,
 	shikiThemeFromPiTheme,
+	softenSemanticRgb,
 	terminalDefaultColors,
 	themeAppearance,
 	themeTokenRgb,
@@ -126,10 +128,16 @@ const RESET = "\x1b[0m";
 const TRANSPARENT_BG = "\x1b[49m";
 const TRANSPARENT_RESET = `${RESET}${TRANSPARENT_BG}`;
 
-// User/code box borders and thinking/thought text use the outline chrome color, branch
-// connectors ├└│ the fainter branch color (see chromeAnsi / syncOutlineChromeFromBranch).
-let BORDER_COLOR = "\x1b[38;5;238m";
-let CODE_BLOCK_LANG_FG = "\x1b[38;2;95;95;95m";
+// 4-tier chrome hierarchy (hairline / meta / secondary / emphasis) is derived
+// dynamically from the active theme in chromeAnsi / syncOutlineChromeFromBranch.
+let BORDER_COLOR = "\x1b[38;2;64;64;66m";
+let META_FG = "\x1b[38;2;96;96;100m";
+let SECONDARY_FG = "\x1b[38;2;138;138;142m";
+let WORKED_LINE_FG = META_FG;
+let THINKING_TEXT_FG = SECONDARY_FG;
+let CODE_BLOCK_LANG_FG = META_FG;
+let USER_PROMPT_MARK_FG = "\x1b[38;2;215;119;87m";
+let ASSISTANT_DOT_FG = "\x1b[38;2;226;224;220m";
 const CHROME_ITALIC = "\x1b[3m";
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 const ANSI_PRESENT_RE = /\x1b\[[0-9;]*m/;
@@ -238,6 +246,11 @@ interface SettingsFile {
 	 * tool rows they separated merge into one group.
 	 */
 	thinkingMode?: "live" | "full" | "latest";
+	/**
+	 * Maximum visual body lines shown in the live thinking rolling window when
+	 * `thinkingMode` is `live` or `latest`. Defaults to 6; set 0 for unlimited.
+	 */
+	liveThinkingLines?: number;
 }
 
 const _settingsCache = new Map<string, { value: SettingsFile; timestamp: number }>();
@@ -534,11 +547,6 @@ function formatCodeBlockLanguageLabel(language: string): string {
 	return raw.toLowerCase();
 }
 
-function mutedDotFill(count: number): string {
-	if (count <= 0) return "";
-	return `${BORDER_COLOR}${"·".repeat(count)}${TRANSPARENT_RESET}`;
-}
-
 function padRenderedLineToWidth(line: string, width: number): string {
 	if (width <= 0) return "";
 	const ceiling = Math.min(width, terminalColumnCeiling() || width);
@@ -548,9 +556,10 @@ function padRenderedLineToWidth(line: string, width: number): string {
 }
 
 function isCodeBoxChromeLine(line: string): boolean {
+	if (line.includes(COPY_DROP_LINE)) return true;
 	const plain = stripAnsi(line).trim();
 	if (!plain) return false;
-	if (/^[╭╮╰╯│·\s]+$/.test(plain) && /[╭╮╰╯│]/.test(plain)) return true;
+	if (/^[╭╮╰╯]+$/.test(plain)) return true;
 	if (/^╭/.test(plain) && /╮$/.test(plain)) return true;
 	if (/^╰/.test(plain) && /╯$/.test(plain)) return true;
 	return false;
@@ -619,51 +628,35 @@ function copyPayloadForLine(line: string): string | undefined {
 	return plain;
 }
 
-function roundedCodeBlockTop(width: number, language: string): string {
-	if (width <= 1) return `${BORDER_COLOR}│${TRANSPARENT_RESET}`;
+function codeRailHeader(width: number, language: string): string | undefined {
 	let label = formatCodeBlockLanguageLabel(language);
-	if (!label || width < 8) {
-		const inner = Math.max(0, width - 2);
-		return `${BORDER_COLOR}╭${TRANSPARENT_RESET}${mutedDotFill(inner)}${BORDER_COLOR}╮${TRANSPARENT_RESET}`;
-	}
-	const maxLabelWidth = Math.max(1, width - 6);
+	if (!label || width < 4) return undefined;
+	const maxLabelWidth = Math.max(1, width - 2);
 	if (visibleWidth(label) > maxLabelWidth) {
 		label = truncateToWidth(label, maxLabelWidth, "…", false);
 	}
 	const labelStyled = `${CODE_BLOCK_LANG_FG}${CHROME_ITALIC}${label}${RESET}${TRANSPARENT_RESET}`;
-	const labelW = visibleWidth(labelStyled);
-	const dotCount = Math.max(0, width - 6 - labelW);
-	return `${BORDER_COLOR}╭· ${TRANSPARENT_RESET}${labelStyled} ${mutedDotFill(dotCount)}${BORDER_COLOR} ╮${TRANSPARENT_RESET}`;
+	return `${COPY_DROP_LINE}${BORDER_COLOR}│${TRANSPARENT_RESET} ${labelStyled}`;
 }
 
-function roundedCodeBlockBottom(width: number): string {
-	if (width <= 1) return `${BORDER_COLOR}│${TRANSPARENT_RESET}`;
-	const inner = Math.max(0, width - 2);
-	return `${BORDER_COLOR}╰${TRANSPARENT_RESET}${mutedDotFill(inner)}${BORDER_COLOR}╯${TRANSPARENT_RESET}`;
-}
-
-function borderedCodeBlockLine(line: string, width: number): string {
-	const innerWidth = Math.max(1, width - 4);
-	let content = line;
-	if (visibleWidth(content) > innerWidth) {
-		content = truncateToWidth(content, innerWidth, "", false);
-	}
-	const padding = " ".repeat(Math.max(0, innerWidth - visibleWidth(content)));
-	const indent = content.startsWith(PI_CODE_BLOCK_INDENT) ? PI_CODE_BLOCK_INDENT : "";
-	const code = content.slice(indent.length);
-	// Borders and Pi's code indent stay out of copies; padding is trailing space after trimEnd.
-	const left = copySkip(`${BORDER_COLOR}│${TRANSPARENT_RESET} ${indent}`);
-	const right = copySkip(` ${BORDER_COLOR}│${TRANSPARENT_RESET}`);
-	return `${left}${code}${padding}${right}`;
+function codeRailBodyLine(line: string, width: number): string {
+	const indent = line.startsWith(PI_CODE_BLOCK_INDENT) ? PI_CODE_BLOCK_INDENT : "";
+	const code = line.slice(indent.length);
+	// Left hairline rail + Pi's code indent stay out of fullscreen copies; right side stays open.
+	const railPrefix = copySkip(`${BORDER_COLOR}│${TRANSPARENT_RESET} ${indent}`);
+	const maxCodeWidth = Math.max(1, width - 2 - indent.length);
+	const clampedCode = visibleWidth(code) > maxCodeWidth ? truncateToWidth(code, maxCodeWidth, "", false) : code;
+	return `${railPrefix}${clampedCode}`;
 }
 
 function boxRenderedCodeBlock(bodyLines: string[], language: string, width: number): string[] {
 	const safeWidth = Math.max(4, Number.isFinite(width) ? Math.floor(width) : 0);
-	const framed = [
-		`${COPY_DROP_LINE}${roundedCodeBlockTop(safeWidth, language)}`,
-		...bodyLines.map((line) => borderedCodeBlockLine(line, safeWidth)),
-		`${COPY_DROP_LINE}${roundedCodeBlockBottom(safeWidth)}`,
-	];
+	const framed: string[] = [];
+	const header = codeRailHeader(safeWidth, language);
+	if (header) framed.push(header);
+	for (const line of bodyLines) {
+		framed.push(codeRailBodyLine(line, safeWidth));
+	}
 	return framed.map((line) => padRenderedLineToWidth(line, safeWidth));
 }
 
@@ -785,6 +778,15 @@ function getThinkingMode(cwd?: string): ThinkingMode {
 	return getMode(readSettings(cwd).thinkingMode, THINKING_MODES, "live");
 }
 
+const DEFAULT_LIVE_THINKING_LINES = 6;
+
+function liveThinkingLineLimit(cwd?: string): number {
+	const value = readSettings(cwd).liveThinkingLines;
+	if (value === 0) return Infinity;
+	if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.floor(value);
+	return DEFAULT_LIVE_THINKING_LINES;
+}
+
 function isAssistantThinkingComplete(comp: any, message: any): boolean {
 	if (!message || message.role !== "assistant") return false;
 	if (getThinkingDurationMetadata(message) !== undefined) return true;
@@ -840,9 +842,10 @@ function getToolStatusForGroup(tool: any): ToolStatus {
 	return "success";
 }
 
-let TOOL_STATUS_SUCCESS = "\x1b[32m";
-let TOOL_STATUS_ERROR = "\x1b[31m";
-let TOOL_STATUS_PENDING = "\x1b[90m";
+let TOOL_STATUS_ACTIVE = "\x1b[38;2;215;119;87m";
+let TOOL_STATUS_SUCCESS = "\x1b[38;2;106;168;122m";
+let TOOL_STATUS_ERROR = "\x1b[38;2;228;102;108m";
+let TOOL_STATUS_PENDING = "\x1b[38;2;120;122;128m";
 
 function statusText(status: ToolStatus, count: number): string {
 	const label = status === "success" ? "done" : status === "error" ? "failed" : "running";
@@ -902,14 +905,14 @@ function paintStatusDot(colorAnsi: string): string {
 	return `${colorAnsi}${STATUS_DOT_BOLD}${STATUS_DOT_FILLED}${TRANSPARENT_RESET}`;
 }
 
-function themeStatusDot(theme: Theme, colorKey: "success" | "error" | "dim" | "muted"): string {
-	if (!themeAdaptiveEnabled()) {
-		const color = colorKey === "success" ? _claudeStyleDefaults.TOOL_STATUS_SUCCESS
-			: colorKey === "error" ? _claudeStyleDefaults.TOOL_STATUS_ERROR : _claudeStyleDefaults.TOOL_STATUS_PENDING;
-		return paintStatusDot(color);
-	}
-	// theme.fg may not preserve nested SGR cleanly — color the glyph string itself.
-	return theme.fg(colorKey, `${STATUS_DOT_BOLD}${STATUS_DOT_FILLED}`);
+function themeStatusDot(theme: Theme, colorKey: "success" | "error" | "dim" | "muted" | "active"): string {
+	if (theme) applyThemePaletteIfNeeded(theme);
+	const color =
+		colorKey === "active" ? TOOL_STATUS_ACTIVE
+		: colorKey === "success" ? TOOL_STATUS_SUCCESS
+		: colorKey === "error" ? TOOL_STATUS_ERROR
+		: TOOL_STATUS_PENDING;
+	return paintStatusDot(color);
 }
 
 function agentBreatheGlyphRaw(): string {
@@ -917,7 +920,7 @@ function agentBreatheGlyphRaw(): string {
 	return AGENT_BREATHE_GLYPHS[_globalBlinkPhaseIndex % AGENT_BREATHE_LEN];
 }
 
-function paintAgentBreatheDot(colorAnsi: string = TOOL_STATUS_SUCCESS): string {
+function paintAgentBreatheDot(colorAnsi: string = TOOL_STATUS_ACTIVE): string {
 	const glyph = agentBreatheGlyphRaw();
 	if (glyph === " ") return " ";
 	// Bold only on the largest frame so weight changes without shifting the cell.
@@ -926,20 +929,17 @@ function paintAgentBreatheDot(colorAnsi: string = TOOL_STATUS_SUCCESS): string {
 }
 
 function agentBreatheDot(theme: Theme): string {
-	if (!themeAdaptiveEnabled()) return paintAgentBreatheDot(_claudeStyleDefaults.TOOL_STATUS_SUCCESS);
-	const glyph = agentBreatheGlyphRaw();
-	if (glyph === " ") return " ";
-	const bold = glyph === "●" ? STATUS_DOT_BOLD : "";
-	return theme.fg("success", `${bold}${glyph}`);
+	if (theme) applyThemePaletteIfNeeded(theme);
+	return paintAgentBreatheDot(TOOL_STATUS_ACTIVE);
 }
 
 function groupStatusLight(status: ToolStatus, options?: { agentBreathe?: boolean }): string {
-	const color = status === "success" ? TOOL_STATUS_SUCCESS : status === "error" ? TOOL_STATUS_ERROR : TOOL_STATUS_PENDING;
+	const color = status === "success" ? TOOL_STATUS_SUCCESS : status === "error" ? TOOL_STATUS_ERROR : TOOL_STATUS_ACTIVE;
 	if (status === "pending") {
 		// Prefer the shared blink phase over wall-clock so group lights stay in sync
 		// with the global timer (and Agent breathe). Space keeps column alignment.
-		if (options?.agentBreathe) return paintAgentBreatheDot(TOOL_STATUS_SUCCESS);
-		return _globalBlinkPhase ? paintStatusDot(TOOL_STATUS_SUCCESS) : " ";
+		if (options?.agentBreathe) return paintAgentBreatheDot(TOOL_STATUS_ACTIVE);
+		return _globalBlinkPhase ? paintStatusDot(TOOL_STATUS_ACTIVE) : " ";
 	}
 	return paintStatusDot(color);
 }
@@ -1406,7 +1406,10 @@ class ToolGroupComponent extends Container {
 		if (palette === undefined || palette === this.paletteFingerprint) return;
 		const changed = this.paletteFingerprint !== undefined;
 		this.paletteFingerprint = palette;
-		if (changed) for (const tool of this.tools) tool?.invalidate?.();
+		if (changed) {
+			if (_lastSeenTheme) applyThemePaletteIfNeeded(_lastSeenTheme);
+			for (const tool of this.tools) tool?.invalidate?.();
+		}
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
@@ -1434,7 +1437,11 @@ class ToolGroupComponent extends Container {
 		const safeWidth = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 1;
 		// Unchanged groups reuse their layout until content, time or animation changes.
 		// Remember the palette this group was drawn with (see invalidate()).
-		if (this.paletteFingerprint === undefined) this.paletteFingerprint = currentThemePaletteFingerprint();
+		if (this.paletteFingerprint === undefined) {
+			const theme = _lastSeenTheme ?? getGlobalPiTheme();
+			if (theme) applyThemePaletteIfNeeded(theme);
+			this.paletteFingerprint = currentThemePaletteFingerprint();
+		}
 		// Child mutations mark dirty without repeating the theme invalidation pass.
 		if (
 			!this.dirty
@@ -1490,11 +1497,14 @@ class ToolGroupComponent extends Container {
 			// command". While running: "Reading 2 files, running 1 shell command… · 3s", with
 			// the call in progress underneath. ctrl+o (or a click) shows every call.
 			const sentence = groupSentence(this.tools, running);
+			const styledSentence = !running && status.error === 0
+				? `${SECONDARY_FG}${sentence}${TRANSPARENT_RESET}`
+				: sentence;
 			const elapsed = running && this.runStartedAt !== undefined
-				? `${FG_DIM} · ${formatElapsedSeconds(Date.now() - this.runStartedAt)}${TRANSPARENT_RESET}`
+				? `${META_FG} · ${formatElapsedSeconds(Date.now() - this.runStartedAt)}${TRANSPARENT_RESET}`
 				: "";
 			const failed = status.error > 0 ? ` ${TOOL_STATUS_ERROR}· ${status.error} failed${TRANSPARENT_RESET}` : "";
-			const summary = ` ${light} ${sentence}${running ? "…" : ""}${elapsed}${failed}${toolOutputDetailHint(undefined as any, this.expanded, true)}`;
+			const summary = ` ${light} ${styledSentence}${running ? "…" : ""}${elapsed}${failed}${toolOutputDetailHint(undefined as any, this.expanded, true)}`;
 			const header = [" ".repeat(safeWidth), clampLineWidth(summary, safeWidth)];
 			if (running && !this.expanded) {
 				const active = pendingTools[pendingTools.length - 1];
@@ -1503,8 +1513,7 @@ class ToolGroupComponent extends Container {
 					const activeLine = stripAnsi(getCompactToolLine(active, Math.max(1, safeWidth - 3), undefined, false))
 						.trim()
 						.replace(/\s+\(\d+ lines?\)$/, "");
-					const dim = safeFgAnsi(getGlobalPiTheme(), "dim") ?? FG_DIM;
-					header.push(clampLineWidth(` ${BRANCH_INDENT}${currentToolBranchAnsi()}└${TRANSPARENT_RESET} ${dim}${activeLine}${TRANSPARENT_RESET}`, safeWidth));
+					header.push(clampLineWidth(` ${BRANCH_INDENT}${currentToolBranchAnsi()}└${TRANSPARENT_RESET} ${META_FG}${activeLine}${TRANSPARENT_RESET}`, safeWidth));
 				}
 			}
 			recordLines(header, undefined);
@@ -2010,9 +2019,13 @@ function detailHintParts(expanded: boolean, hasMore: boolean): string[] {
 
 /** " (ctrl+o to toggle)", or " (ctrl+o to collapse • ctrl+shift+o more detail)" when expanded. */
 function toolOutputDetailHint(_theme: Theme, expanded: boolean, hasMore = false): string {
-	const dim = safeFgAnsi(getGlobalPiTheme(), "dim") ?? FG_DIM;
-	const paren = (glyph: string) => `${dim}${glyph}\x1b[39m`;
-	return ` ${paren("(")}${detailHintParts(expanded, hasMore).join(paren(" • "))}${paren(")")}`;
+	const meta = META_FG;
+	const parts = detailHintParts(expanded, hasMore).map((part) => {
+		const plainPart = stripAnsi(part);
+		return `${meta}${plainPart}\x1b[39m`;
+	});
+	const paren = (glyph: string) => `${meta}${glyph}\x1b[39m`;
+	return ` ${paren("(")}${parts.join(paren(" • "))}${paren(")")}`;
 }
 
 /** " • ctrl+o to toggle", for text that is already in parentheses ("… (12 more lines • …)"). */
@@ -2581,8 +2594,6 @@ function workedMetadataForMessage(message: any): { duration: number; sessionTota
 let thinkingBlockStartMs = 0;
 /** True from thinking_start until thinking_end on the current assistant stream. */
 let thinkingBlockInFlight = false;
-// WORKED_LINE_FG is theme-derived (from "muted") when themeAdaptive is on.
-let WORKED_LINE_FG = "\x1b[38;2;140;140;140m";
 let currentAgentWorkStartMs: number | undefined;
 let currentAssistantMessageStartMs: number | undefined;
 // Session-wide accumulators for the "Turn took … (Total time … · N turns)" line.
@@ -2653,17 +2664,25 @@ function thinkingSummaryStyledText(body: string, hovered = false): string {
 	return `   ${color}${body}${RESET}`;
 }
 
-/** Brighten an existing color without changing its hue. */
+function currentHoverSurfaceAndFg(): { background: { r: number; g: number; b: number }; foreground: { r: number; g: number; b: number } } {
+	const theme = _lastSeenTheme ?? getGlobalPiTheme();
+	const defaults = theme ? terminalDefaultColors(theme) : null;
+	if (defaults) return defaults;
+	return isLightThemeBackground(theme)
+		? { background: LIGHT_FALLBACK_BG, foreground: LIGHT_FALLBACK_FG }
+		: { background: DARK_FALLBACK_BG, foreground: DARK_FALLBACK_FG };
+}
+
+/** Shift an existing RGB color toward the active theme's foreground (brighter on dark, darker on light). */
 function brightenRgb(r: number, g: number, b: number): string {
-	const maximum = Math.max(r, g, b);
-	if (maximum === 0) return `\x1b[38;2;${r};${g};${b}m`;
-	const scale = Math.min(1.12, 255 / maximum);
-	return `\x1b[38;2;${Math.round(r * scale)};${Math.round(g * scale)};${Math.round(b * scale)}m`;
+	const theme = _lastSeenTheme ?? getGlobalPiTheme();
+	const { foreground } = currentHoverSurfaceAndFg();
+	return rgbFgAnsi(theme, emphasizeRgb({ r, g, b }, foreground, 0.42));
 }
 
 function brightenAnsi(baseAnsi: string): string {
 	const rgb = parseAnsiRgb(baseAnsi);
-	if (!rgb) return "\x1b[97m";
+	if (!rgb) return chromeAnsi(_lastSeenTheme ?? getGlobalPiTheme(), "emphasis");
 	return brightenRgb(rgb.r, rgb.g, rgb.b);
 }
 
@@ -2728,9 +2747,7 @@ class HiddenThinkingSummary {
 			return this.cachedLines;
 		}
 		const summary = thinkingSummaryStyledText(this.body, this.hovered);
-		const gutter = this.body === "Thinking…"
-			? thinkingGutter()
-			: copySkip(` ${paintStatusDot(safeFgAnsi(_lastSeenTheme, "border") ?? "\x1b[34m")} `);
+		const gutter = thinkingGutter();
 		const text = gutter + summary.slice(3);
 		const line = padRenderedLineToWidth(clampLineWidth(text, safeWidth), safeWidth);
 		this.cachedWidth = width;
@@ -2850,9 +2867,9 @@ const MATH_COMMANDS: Record<string, string> = {
 
 const COPY_SAFE_MARKDOWN_LINKS_FLAG = Symbol.for("pi-claude-style-tools:copy-safe-markdown-links");
 
-/** Unordered list marker: monochrome ◉ (fisheye) instead of "- " (thinking blocks skip this). */
+/** Unordered list marker: light bullet • instead of "- " (thinking blocks skip this). */
 function assistantListBulletMarker(marker: string): string {
-	if (marker.startsWith("- ")) return `◉ ${marker.slice(2)}`;
+	if (marker.startsWith("- ")) return `• ${marker.slice(2)}`;
 	return marker;
 }
 
@@ -3206,23 +3223,246 @@ function renderMathBlock(raw: string, width: number, theme: MarkdownThemeLike): 
 		.flatMap((line) => wrapTextWithAnsi(theme.bold(line), safeWidth));
 }
 
+function isMarkdownFenceHeaderLine(trimmed: string): { char: "`" | "~"; len: number } | undefined {
+	const match = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+	if (!match) return undefined;
+	const fence = match[1];
+	const char = fence[0] as "`" | "~";
+	const info = match[2] ?? "";
+	if (char === "`" && info.includes("`")) return undefined;
+	return { char, len: fence.length };
+}
+
+function isMarkdownListLine(line: string): boolean {
+	return /^[ \t]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+/.test(line);
+}
+
+function isMarkdownIndentedContinuation(line: string): boolean {
+	return /^[ \t]{2,}\S/.test(line);
+}
+
+function findNextNonBlankLine(lines: string[], startIndex: number): string | undefined {
+	for (let i = startIndex; i < lines.length; i++) {
+		if (lines[i].trim().length > 0) return lines[i];
+	}
+	return undefined;
+}
+
+/**
+ * Split Markdown text at safe top-level blank-line boundaries so already-closed
+ * blocks (paragraphs, headings, fenced code blocks, tables) can be frozen and
+ * cached during streaming while only the active trailing block re-renders.
+ */
+function splitStableMarkdownBlocks(text: string): { stable: string[]; tail: string } {
+	if (!text || /^\s*\[[^\]]+\]:\s/m.test(text)) {
+		return { stable: [], tail: text };
+	}
+	const lines = text.split(/\r?\n/);
+	const stable: string[] = [];
+	let blockLines: string[] = [];
+	let lastNonBlankLine = "";
+	let inFence: { char: "`" | "~"; len: number } | null = null;
+	let mathCloseDelimiter: string | null = null;
+
+	const flushStable = () => {
+		while (blockLines.length > 0 && blockLines[blockLines.length - 1].trim() === "") blockLines.pop();
+		while (blockLines.length > 0 && blockLines[0].trim() === "") blockLines.shift();
+		if (blockLines.length > 0) stable.push(blockLines.join("\n"));
+		blockLines = [];
+		lastNonBlankLine = "";
+	};
+
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		const trimmed = line.trim();
+
+		if (inFence) {
+			blockLines.push(line);
+			if (trimmed.length > 0) lastNonBlankLine = line;
+			const closeRe = new RegExp(`^${inFence.char}{${inFence.len},}[ \\t]*$`);
+			if (closeRe.test(trimmed)) inFence = null;
+			continue;
+		}
+
+		if (mathCloseDelimiter) {
+			blockLines.push(line);
+			if (trimmed.length > 0) lastNonBlankLine = line;
+			if (trimmed.includes(mathCloseDelimiter)) mathCloseDelimiter = null;
+			continue;
+		}
+
+		if (trimmed === "") {
+			const nextNonBlank = findNextNonBlankLine(lines, i + 1);
+			const canSplit =
+				blockLines.length > 0
+				&& nextNonBlank !== undefined
+				&& !(isMarkdownListLine(lastNonBlankLine) && (isMarkdownListLine(nextNonBlank) || isMarkdownIndentedContinuation(nextNonBlank)))
+				&& !(lastNonBlankLine.trimStart().startsWith(">") && nextNonBlank.trimStart().startsWith(">"));
+			if (canSplit) {
+				flushStable();
+				while (i + 1 < lines.length && lines[i + 1].trim() === "") i++;
+				continue;
+			}
+			if (blockLines.length > 0) blockLines.push(line);
+			continue;
+		}
+
+		const fence = isMarkdownFenceHeaderLine(trimmed);
+		if (fence) {
+			inFence = fence;
+			blockLines.push(line);
+			lastNonBlankLine = line;
+			continue;
+		}
+
+		// Track multiline display math blocks so we never split inside them.
+		if (trimmed === "$$" || (trimmed.startsWith("$$") && !trimmed.slice(2).includes("$$"))) {
+			mathCloseDelimiter = "$$";
+		} else if (trimmed === "\\[" || (trimmed.startsWith("\\[") && !trimmed.includes("\\]"))) {
+			mathCloseDelimiter = "\\]";
+		} else {
+			const beginMatch = /^\\begin\{([^{}]+)\}/.exec(trimmed);
+			if (beginMatch && !trimmed.includes(`\\end{${beginMatch[1]}}`)) {
+				mathCloseDelimiter = `\\end{${beginMatch[1]}}`;
+			}
+		}
+
+		blockLines.push(line);
+		lastNonBlankLine = line;
+	}
+
+	const tail = blockLines.join("\n");
+	if (stable.length > 0 && !tail.trim()) {
+		const popped = stable.pop()!;
+		return { stable, tail: popped };
+	}
+	return { stable, tail };
+}
+
+interface FrozenMarkdownBlock {
+	source: string;
+	segments: ParagraphSegment[];
+	cachedWidth?: number;
+	cachedEpoch?: number;
+	cachedLines?: string[];
+}
+
+function renderParagraphSegmentsAtWidth(
+	segments: ParagraphSegment[],
+	contentWidth: number,
+	markdownTheme: MarkdownThemeLike,
+): string[] {
+	const raw = segments.flatMap((segment) => (
+		segment.kind === "math"
+			? renderMathBlock(segment.raw, contentWidth, markdownTheme)
+			: sanitizeRenderedTextBlockLines(segment.md.render(contentWidth), contentWidth)
+	));
+	return trimRenderedBlankLines(raw);
+}
+
+function markdownOptionsEqual(a: MarkdownOptions | undefined, b: MarkdownOptions | undefined): boolean {
+	if (a === b) return true;
+	const keysA = a ? Object.keys(a) : [];
+	const keysB = b ? Object.keys(b) : [];
+	if (keysA.length !== keysB.length) return false;
+	for (const key of keysA) {
+		if ((a as Record<string, unknown>)[key] !== (b as Record<string, unknown>)[key]) return false;
+	}
+	return true;
+}
+
 class DottedParagraph {
-	private segments: ParagraphSegment[];
+	private rawText = "";
+	private normalizedText = "";
+	private rawMarkdownTheme: MarkdownThemeLike;
 	private markdownTheme: MarkdownThemeLike;
+	private options?: MarkdownOptions;
+	private frozenBlocks: FrozenMarkdownBlock[] = [];
+	private tailSource = "";
+	private tailSegments: ParagraphSegment[] = [];
+	private tailCachedWidth?: number;
+	private tailCachedEpoch?: number;
+	private tailCachedLines?: string[];
 	private cachedWidth?: number;
 	private cachedLines?: string[];
 	private chromeEpoch = -1;
 
 	constructor(text: string, markdownTheme: MarkdownThemeLike, options?: MarkdownOptions) {
+		this.rawMarkdownTheme = markdownTheme;
 		this.markdownTheme = copySafeMarkdownTheme(markdownTheme);
-		this.segments = buildParagraphSegments(stripTransientMagicContextTags(text), this.markdownTheme, options);
+		this.options = options;
+		this.updateText(text, markdownTheme, options);
+	}
+
+	updateText(text: string, markdownTheme: MarkdownThemeLike = this.rawMarkdownTheme, options: MarkdownOptions | undefined = this.options): boolean {
+		const themeChanged = this.rawMarkdownTheme !== markdownTheme || !markdownOptionsEqual(this.options, options);
+		if (themeChanged) {
+			this.rawMarkdownTheme = markdownTheme;
+			this.markdownTheme = copySafeMarkdownTheme(markdownTheme);
+			this.options = options;
+			this.frozenBlocks = [];
+			this.tailSource = "";
+			this.tailSegments = [];
+			this.tailCachedWidth = undefined;
+			this.tailCachedEpoch = undefined;
+			this.tailCachedLines = undefined;
+		}
+		if (!themeChanged && this.rawText === text) return false;
+		this.rawText = text;
+		const normalized = stripTransientMagicContextTags(text);
+		if (!themeChanged && this.normalizedText === normalized && (this.frozenBlocks.length > 0 || this.tailSegments.length > 0 || !normalized.trim())) {
+			return false;
+		}
+		this.normalizedText = normalized;
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
+		this.chromeEpoch = -1;
+
+		const { stable, tail } = splitStableMarkdownBlocks(normalized);
+		let prefixLen = 0;
+		while (
+			prefixLen < this.frozenBlocks.length
+			&& prefixLen < stable.length
+			&& this.frozenBlocks[prefixLen].source === stable[prefixLen]
+		) {
+			prefixLen++;
+		}
+		if (prefixLen < this.frozenBlocks.length) {
+			this.frozenBlocks.length = prefixLen;
+		}
+		for (let i = prefixLen; i < stable.length; i++) {
+			const source = stable[i];
+			this.frozenBlocks.push({
+				source,
+				segments: buildParagraphSegments(source, this.markdownTheme, this.options),
+			});
+		}
+		if (themeChanged || this.tailSource !== tail) {
+			this.tailSource = tail;
+			this.tailSegments = buildParagraphSegments(tail, this.markdownTheme, this.options);
+			this.tailCachedWidth = undefined;
+			this.tailCachedEpoch = undefined;
+			this.tailCachedLines = undefined;
+		}
+		return true;
 	}
 
 	invalidate(): void {
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
 		this.chromeEpoch = -1;
-		for (const segment of this.segments) {
+		for (const block of this.frozenBlocks) {
+			block.cachedWidth = undefined;
+			block.cachedEpoch = undefined;
+			block.cachedLines = undefined;
+			for (const segment of block.segments) {
+				if (segment.kind === "markdown") segment.md.invalidate();
+			}
+		}
+		this.tailCachedWidth = undefined;
+		this.tailCachedEpoch = undefined;
+		this.tailCachedLines = undefined;
+		for (const segment of this.tailSegments) {
 			if (segment.kind === "markdown") segment.md.invalidate();
 		}
 	}
@@ -3241,25 +3481,50 @@ class DottedParagraph {
 		if (safeWidth <= PREFIX_W) {
 			this.cachedWidth = width;
 			this.chromeEpoch = _toolBranchVisualEpoch;
-			this.cachedLines = [clampLineWidth(" ● ", safeWidth)];
+			this.cachedLines = [clampLineWidth(` ${ASSISTANT_DOT_FG}●${RESET} `, safeWidth)];
 			return this.cachedLines;
 		}
 		const contentWidth = safeWidth - PREFIX_W;
-		const lines = this.segments.flatMap((segment) => {
-			return segment.kind === "math"
-				? renderMathBlock(segment.raw, contentWidth, this.markdownTheme)
-				: sanitizeRenderedTextBlockLines(segment.md.render(contentWidth), contentWidth);
-		});
+		const lines: string[] = [];
+		const appendBlock = (blockLines: string[]) => {
+			if (blockLines.length === 0) return;
+			if (lines.length > 0) lines.push("");
+			for (const l of blockLines) lines.push(l);
+		};
+		for (const block of this.frozenBlocks) {
+			if (
+				!block.cachedLines
+				|| block.cachedWidth !== contentWidth
+				|| block.cachedEpoch !== _toolBranchVisualEpoch
+			) {
+				block.cachedLines = renderParagraphSegmentsAtWidth(block.segments, contentWidth, this.markdownTheme);
+				block.cachedWidth = contentWidth;
+				block.cachedEpoch = _toolBranchVisualEpoch;
+			}
+			appendBlock(block.cachedLines);
+		}
+		if (
+			!this.tailCachedLines
+			|| this.tailCachedWidth !== contentWidth
+			|| this.tailCachedEpoch !== _toolBranchVisualEpoch
+		) {
+			this.tailCachedLines = renderParagraphSegmentsAtWidth(this.tailSegments, contentWidth, this.markdownTheme);
+			this.tailCachedWidth = contentWidth;
+			this.tailCachedEpoch = _toolBranchVisualEpoch;
+		}
+		appendBlock(this.tailCachedLines);
+
 		const looksLikeTaskStatus = lines.some((line) => /\b(?:transcript:|No output\.|Wrapped up)/.test(stripAnsi(line)));
 		const displayLines = looksLikeTaskStatus ? lines.map(normalizeLeadingCheckGlyph) : lines;
 		let dotPlaced = false;
 		const gutter = copySkip("   ");
+		const dotGutter = copySkip(` ${ASSISTANT_DOT_FG}●${RESET} `);
 		const rendered = displayLines.map((line: string) => {
 			if (!stripAnsi(line).trim()) return `${gutter}${line}`;
 			if (isCodeBoxChromeLine(line)) return `${gutter}${line}`;
 			if (!dotPlaced) {
 				dotPlaced = true;
-				return `${copySkip(" ● ")}${line}`;
+				return `${dotGutter}${line}`;
 			}
 			return `${gutter}${line}`;
 		}).map((line) => {
@@ -3308,7 +3573,11 @@ function replaceHiddenThinkingPlaceholders(container: { children?: any[] }, mess
 }
 
 class ThinkingParagraph {
-	private text: string;
+	private rawText = "";
+	private normalizedText = "";
+	private text = "";
+	private liveWindowLimit = Infinity;
+	private droppedRawLines = 0;
 	private hovered = false;
 	private cachedWidth?: number;
 	private cachedLines?: string[];
@@ -3330,17 +3599,56 @@ class ThinkingParagraph {
 		_markdownTheme: ConstructorParameters<typeof Markdown>[3],
 		_defaultTextStyle?: ConstructorParameters<typeof Markdown>[4],
 		options?: MarkdownOptions,
+		liveWindowLimit = Infinity,
 	) {
+		this.updateText(text, options, liveWindowLimit);
+	}
+
+	updateText(
+		rawText: string,
+		options: MarkdownOptions | undefined = this.options,
+		liveWindowLimit = this.liveWindowLimit,
+	): boolean {
+		const clean = stripTransientMagicContextTags(rawText);
+		const limit = Number.isFinite(liveWindowLimit) && liveWindowLimit > 0 ? Math.floor(liveWindowLimit) : Infinity;
+		if (this.rawText === rawText && this.normalizedText === clean && markdownOptionsEqual(this.options, options) && this.liveWindowLimit === limit && this.text !== "") {
+			return false;
+		}
+		this.rawText = rawText;
+		this.normalizedText = clean;
+		this.options = options;
+		this.liveWindowLimit = limit;
+
+		let nextBody = clean;
+		let dropped = 0;
+		if (Number.isFinite(limit)) {
+			const rawLines = clean.split(/\r?\n/);
+			const maxRawTail = Math.max(limit * 4, 24);
+			if (rawLines.length > maxRawTail) {
+				dropped = rawLines.length - maxRawTail;
+				nextBody = rawLines.slice(-maxRawTail).join("\n");
+			}
+		}
+		this.droppedRawLines = dropped;
 		// Prefix only the renderer's private copy. The assistant message itself is
 		// canonical session data and must remain untouched for compaction replay.
-		this.text = prefixThinkingLine(stripTransientMagicContextTags(text), undefined);
-		this.options = options;
+		const nextText = dropped > 0 ? nextBody : prefixThinkingLine(nextBody, undefined);
+		const textChanged = nextText !== this.text;
+		this.text = nextText;
+		if (textChanged) {
+			this.cachedMd = undefined;
+			this.cachedMdEpoch = -1;
+			this.cachedBaseLines = undefined;
+		}
+		this.cachedLines = undefined;
+		this.cachedWidth = undefined;
+		return true;
 	}
 
 	private thinkingMarkdown(): InstanceType<typeof Markdown> {
 		if (this.cachedMd && this.cachedMdEpoch === _toolBranchVisualEpoch) return this.cachedMd;
-		const DIM_FG = WORKED_LINE_FG;
-		const wrap = (s: string) => `${DIM_FG}${s}`;
+		const BODY_FG = THINKING_TEXT_FG;
+		const wrap = (s: string) => `${BODY_FG}${s}`;
 		const wrapPlain = (s: string) => wrap(stripAnsi(s));
 		const plainTheme: ConstructorParameters<typeof Markdown>[3] = {
 			heading: wrap,
@@ -3357,11 +3665,11 @@ class ThinkingParagraph {
 			italic: wrap,
 			strikethrough: wrap,
 			underline: wrap,
-			highlightCode: (code: string, _lang?: string) => code.split("\n").map((line) => `${DIM_FG}${line}`),
+			highlightCode: (code: string, _lang?: string) => code.split("\n").map((line) => `${BODY_FG}${line}`),
 		};
 		const plainStyle: ConstructorParameters<typeof Markdown>[4] = {
 			italic: false,
-			color: (s: string) => `${DIM_FG}${s}`,
+			color: (s: string) => `${BODY_FG}${s}`,
 		};
 		this.cachedMd = new Markdown(this.text, 0, 0, plainTheme, plainStyle, this.options);
 		this.cachedMdEpoch = _toolBranchVisualEpoch;
@@ -3413,17 +3721,38 @@ class ThinkingParagraph {
 			this.cachedBaseLines = lines;
 		}
 		const displayLines = this.hovered ? lines.map((line) => brightenRenderedLine(line)) : lines;
-		let symbolPlaced = false;
 		const gutter = copySkip("   ");
-		const rendered = displayLines.map((line: string) => {
-			if (!symbolPlaced && stripAnsi(line).trim()) {
-				symbolPlaced = true;
-				// The "Thinking: " label is presentation added by prefixThinkingLine, not the thought.
-				const unlabeled = line.replace(/^((?:\x1b\[[0-9;]*m)*)Thinking: /, (_match, esc: string) => `${esc}${copySkip("Thinking: ")}`);
-				return `${thinkingGutter()}${unlabeled}`;
-			}
-			return `${gutter}${line}`;
-		}).map((line) => clampLineWidth(line, safeWidth));
+		const limit = this.liveWindowLimit;
+		const trimmedLines = trimRenderedBlankLines(displayLines);
+		const hasWindowOverflow = Number.isFinite(limit) && (this.droppedRawLines > 0 || trimmedLines.length > limit);
+		let rendered: string[];
+		if (hasWindowOverflow) {
+			const tailWindow = trimmedLines.slice(-limit);
+			while (tailWindow.length > 1 && isBlankLine(tailWindow[0])) tailWindow.shift();
+			const hiddenCount = this.droppedRawLines + Math.max(0, trimmedLines.length - tailWindow.length);
+			const rawHeader = `Thinking: ··· (${hiddenCount} earlier lines)`;
+			const maxHeaderWidth = Math.max(1, safeWidth - PREFIX_W);
+			const clippedHeader = visibleWidth(rawHeader) > maxHeaderWidth
+				? truncateToWidth(rawHeader, maxHeaderWidth, "…", false)
+				: rawHeader;
+			const headerColor = this.hovered ? brightenAnsi(WORKED_LINE_FG) : WORKED_LINE_FG;
+			const headerLine = `${thinkingGutter()}${headerColor}${copySkip(clippedHeader)}${RESET}`;
+			rendered = [
+				padRenderedLineToWidth(clampLineWidth(headerLine, safeWidth), safeWidth),
+				...tailWindow.map((line) => padRenderedLineToWidth(clampLineWidth(`${gutter}${line}`, safeWidth), safeWidth)),
+			];
+		} else {
+			let symbolPlaced = false;
+			rendered = displayLines.map((line: string) => {
+				if (!symbolPlaced && stripAnsi(line).trim()) {
+					symbolPlaced = true;
+					// The "Thinking: " label is presentation added by prefixThinkingLine, not the thought.
+					const unlabeled = line.replace(/^((?:\x1b\[[0-9;]*m)*)Thinking: /, (_match, esc: string) => `${esc}${copySkip("Thinking: ")}`);
+					return `${thinkingGutter()}${unlabeled}`;
+				}
+				return `${gutter}${line}`;
+			}).map((line) => padRenderedLineToWidth(clampLineWidth(line, safeWidth), safeWidth));
+		}
 		this.cachedWidth = width;
 		this.cachedHovered = this.hovered;
 		this.cachedLines = rendered;
@@ -3774,7 +4103,7 @@ function userMessageBandAnsi(): string {
 }
 
 function markUserPromptLine(line: string, copyMarked = false): string {
-	const mark = `${chromeAnsi(getGlobalPiTheme(), "outline")}${USER_PROMPT_MARK}\x1b[39m`;
+	const mark = `${USER_PROMPT_MARK_FG}${USER_PROMPT_MARK}\x1b[39m`;
 	return line.replace(/^((?:\x1b\[[0-9;]*m)*) {3}/, (_match, esc: string) => (
 		copyMarked ? `${esc}${copySkip(` ${mark} `)}` : `${esc} ${mark} `
 	));
@@ -3819,6 +4148,8 @@ function patchUserMessageRender(): void {
 		};
 	}
 	proto.render = function patchedUserMessageRender(width: number) {
+		const theme = getGlobalPiTheme();
+		if (theme) applyThemePaletteIfNeeded(theme);
 		const cached = messageRenderCacheHit(this, width);
 		if (cached) return cached;
 		if ((this.outputPad ?? 1) < USER_MESSAGE_PAD) this.rebuild?.();
@@ -3892,12 +4223,16 @@ function installPromptMarkerEditor(ctx: any): void {
 	} catch { /* not interactive */ }
 }
 
+const STREAMING_BLOCKS_CACHE = Symbol.for("pi-claude-style-tools:streaming-blocks-cache");
+
 function patchAssistantMessages(): void {
 	const proto = AssistantMessageComponent.prototype as any;
 	if (proto[ASSISTANT_PATCH_FLAG]) return;
 	const originalRender = proto.render;
 	if (typeof originalRender === "function" && !proto[ASSISTANT_RENDER_PATCH_FLAG]) {
 		proto.render = function patchedAssistantMessageRender(width: number) {
+			const theme = getGlobalPiTheme();
+			if (theme) applyThemePaletteIfNeeded(theme);
 			const cached = messageRenderCacheHit(this, width);
 			if (cached) return renderThinkingSpinner(this, cached);
 			visitMarkdownDescendants(this, (child) => {
@@ -3928,6 +4263,8 @@ function patchAssistantMessages(): void {
 		// Content changed (also reached via invalidate() → updateContent): drop the
 		// cached rendered output so the next render rebuilds with the new children.
 		clearMessageRenderCache(this);
+		const globalTheme = getGlobalPiTheme();
+		if (globalTheme) applyThemePaletteIfNeeded(globalTheme);
 		if (!(this as any)[WORKED_START_KEY]) {
 			(this as any)[WORKED_START_KEY] = Date.now();
 		}
@@ -3958,14 +4295,20 @@ function patchAssistantMessages(): void {
 		} finally {
 			(this as any).hideThinkingBlock = originalHideThinkingBlock;
 		}
-		// Replace text-block Markdown children with DottedParagraph wrappers
+		// Replace text-block Markdown children with reusable DottedParagraph / ThinkingParagraph instances.
 		const container = (this as any).contentContainer;
 		if (!container?.children) return;
 		if (hideThinking && messageHasThinkingContent(message)) {
 			replaceHiddenThinkingPlaceholders(container, message);
 		}
 		const mdTheme = (this as any).markdownTheme;
-		for (let i = container.children.length - 1; i >= 0; i--) {
+		const isManuallyExpanded = override === false || thinkingVisibilityOverride === false;
+		const liveWindowLimit = showLiveThinking && !isManuallyExpanded ? liveThinkingLineLimit() : Infinity;
+		const blockCache: { text: DottedParagraph[]; thinking: ThinkingParagraph[] } =
+			this[STREAMING_BLOCKS_CACHE] ?? (this[STREAMING_BLOCKS_CACHE] = { text: [], thinking: [] });
+		let textIndex = 0;
+		let thinkingIndex = 0;
+		for (let i = 0; i < container.children.length; i++) {
 			const child = container.children[i];
 			const inner = (child as any)?.child ?? child;
 			if (isMarkdownComponent(inner)) {
@@ -3975,14 +4318,28 @@ function patchAssistantMessages(): void {
 				const isThinking = !!(inner as any).defaultTextStyle?.italic;
 				if (isThinking) {
 					const style = (inner as any).defaultTextStyle;
-					const replacement = new ThinkingParagraph(text, mdTheme, style, options);
+					let replacement = blockCache.thinking[thinkingIndex];
+					if (replacement) {
+						replacement.updateText(text, options, liveWindowLimit);
+					} else {
+						replacement = new ThinkingParagraph(text, mdTheme, style, options, liveWindowLimit);
+						blockCache.thinking[thinkingIndex] = replacement;
+					}
+					thinkingIndex++;
 					if ((child as any)?.child !== undefined) {
 						(child as any).child = replacement;
 					} else {
 						container.children[i] = replacement;
 					}
 				} else {
-					const replacement = new DottedParagraph(text, mdTheme, options);
+					let replacement = blockCache.text[textIndex];
+					if (replacement) {
+						replacement.updateText(text, mdTheme, options);
+					} else {
+						replacement = new DottedParagraph(text, mdTheme, options);
+						blockCache.text[textIndex] = replacement;
+					}
+					textIndex++;
 					if ((child as any)?.child !== undefined) {
 						(child as any).child = replacement;
 					} else {
@@ -3991,6 +4348,8 @@ function patchAssistantMessages(): void {
 				}
 			}
 		}
+		blockCache.text.length = textIndex;
+		blockCache.thinking.length = thinkingIndex;
 		const workedMetadata = workedMetadataForMessage(message);
 		const explicitDuration = workedMetadata?.duration;
 		const explicitSessionTotal = workedMetadata?.sessionTotal;
@@ -4971,7 +5330,7 @@ function blinkDot(ctx: any, theme: Theme): string {
 	}
 	// Claude Code: solid filled circle that either shows or fully disappears —
 	// never a hollow outlined ○ in the off phase.
-	return _globalBlinkPhase ? themeStatusDot(theme, "success") : " ";
+	return _globalBlinkPhase ? themeStatusDot(theme, "active") : " ";
 }
 
 // ---------------------------------------------------------------------------
@@ -5677,17 +6036,16 @@ let FG_DEL = "\x1b[38;2;200;100;100m";
 let FG_DIM = "\x1b[38;2;80;80;80m";
 let FG_LNUM = "\x1b[38;2;100;100;100m";
 let FG_RULE = "\x1b[38;2;50;50;50m";
-// Branch connectors (├ └ │) and outline chrome (user box, code fences, thinking rule) are neutral
-// marks drawn at a fixed contrast against the terminal background: the background blended toward
-// the terminal's text color until it reaches 2:1 for connectors (rgb 72 on a #161616 terminal) and
-// 5.1:1 for outlines (rgb ~136). That keeps connectors faint but visible on dark, light, and tinted
-// themes alike, with nothing to configure. When pi does not report the terminal's colors (pi < 1.4),
-// the same contrasts are taken against plain black or white, per the theme's appearance.
-type ChromeKind = "branch" | "outline";
-const CHROME_CONTRAST: Record<ChromeKind, number> = { branch: 2.0, outline: 5.1 };
-const DARK_FALLBACK_GRAY: Record<ChromeKind, number> = { branch: 72, outline: 136 };
-const WHITE_RGB = { r: 255, g: 255, b: 255 };
-const BLACK_RGB = { r: 0, g: 0, b: 0 };
+// 4-tier editorial chrome contrast against the active terminal surface:
+// hairline (├ └ │, code rails, rules), meta (Turn took, elapsed, hints, lang labels),
+// secondary (thinking body, settled tool summaries), emphasis (hover & primary marks).
+type ChromeKind = "hairline" | "meta" | "secondary" | "emphasis";
+const CHROME_CONTRAST_DARK: Record<ChromeKind, number> = { hairline: 1.85, meta: 2.65, secondary: 3.8, emphasis: 8.0 };
+const CHROME_CONTRAST_LIGHT: Record<ChromeKind, number> = { hairline: 1.7, meta: 2.8, secondary: 4.2, emphasis: 9.5 };
+const DARK_FALLBACK_BG = { r: 22, g: 22, b: 22 };
+const DARK_FALLBACK_FG = { r: 226, g: 224, b: 220 };
+const LIGHT_FALLBACK_BG = { r: 250, g: 250, b: 248 };
+const LIGHT_FALLBACK_FG = { r: 28, g: 30, b: 34 };
 
 function toolBranchRgbAnsi(gray: number): string {
 	const g = Math.max(0, Math.min(255, Math.round(gray)));
@@ -5700,21 +6058,21 @@ const _chromeAnsiCache = new Map<string, string>();
 /** Chrome color for `kind` on the current terminal background. */
 function chromeAnsi(theme: any, kind: ChromeKind): string {
 	const defaults = theme ? terminalDefaultColors(theme) : null;
-	const light = !defaults && !!theme && isLightThemeBackground(theme);
+	const appearance = theme ? themeAppearance(theme) : undefined;
+	const light = appearance
+		? appearance === "light"
+		: defaults
+			? (0.2126 * defaults.background.r + 0.7152 * defaults.background.g + 0.0722 * defaults.background.b) > 140
+			: !!theme && isLightThemeBackground(theme);
+	const surface = defaults?.background ?? (light ? LIGHT_FALLBACK_BG : DARK_FALLBACK_BG);
+	const fg = defaults?.foreground ?? (light ? LIGHT_FALLBACK_FG : DARK_FALLBACK_FG);
 	const mode = typeof theme?.getColorMode === "function" ? theme.getColorMode() : "truecolor";
-	const key = defaults
-		? `${kind}|${rgbToHex(defaults.background)}|${rgbToHex(defaults.foreground)}|${mode}`
-		: `${kind}|${light ? "light" : "dark"}|${mode}`;
+	const key = `${kind}|${light ? "l" : "d"}|${rgbToHex(surface)}|${rgbToHex(fg)}|${mode}`;
 	let ansi = _chromeAnsiCache.get(key);
 	if (!ansi) {
-		const contrast = CHROME_CONTRAST[kind];
-		const gray = DARK_FALLBACK_GRAY[kind];
-		const rgb = defaults
-			? blendForContrast(defaults.background, defaults.foreground, contrast)
-			: light
-				? blendForContrast(WHITE_RGB, BLACK_RGB, contrast)
-				: { r: gray, g: gray, b: gray };
-		if (_chromeAnsiCache.size > 32) _chromeAnsiCache.clear();
+		const contrast = (light ? CHROME_CONTRAST_LIGHT : CHROME_CONTRAST_DARK)[kind];
+		const rgb = blendForContrast(surface, fg, contrast);
+		if (_chromeAnsiCache.size > 64) _chromeAnsiCache.clear();
 		ansi = rgbFgAnsi(theme, rgb);
 		_chromeAnsiCache.set(key, ansi);
 	}
@@ -5737,17 +6095,23 @@ let _toolBranchThemeHint: any;
 
 /** ├ └ │ color for the current terminal background (resolved on every use, not a stale global). */
 function currentToolBranchAnsi(theme?: any): string {
-	return chromeAnsi(theme ?? _toolBranchThemeHint, "branch");
+	return chromeAnsi(theme ?? _toolBranchThemeHint, "hairline");
 }
 
-/** User box, code fences, thinking/thought: the outline chrome color (stronger than connectors). */
+/** Sync 4-tier chrome variables (hairline, meta, secondary) from the active theme. */
 function syncOutlineChromeFromBranch(theme?: any): void {
-	const outline = chromeAnsi(theme ?? _toolBranchThemeHint, "outline");
-	const prevBorder = BORDER_COLOR;
-	BORDER_COLOR = outline;
-	WORKED_LINE_FG = outline;
-	CODE_BLOCK_LANG_FG = outline;
-	if (outline !== prevBorder) bumpToolBranchVisualEpoch();
+	const t = theme ?? _toolBranchThemeHint;
+	const hairline = chromeAnsi(t, "hairline");
+	const meta = chromeAnsi(t, "meta");
+	const secondary = chromeAnsi(t, "secondary");
+	const changed = hairline !== BORDER_COLOR || meta !== META_FG || secondary !== SECONDARY_FG;
+	BORDER_COLOR = hairline;
+	META_FG = meta;
+	SECONDARY_FG = secondary;
+	WORKED_LINE_FG = meta;
+	CODE_BLOCK_LANG_FG = meta;
+	THINKING_TEXT_FG = secondary;
+	if (changed) bumpToolBranchVisualEpoch();
 }
 
 function applyToolBranchColor(theme?: any): void {
@@ -5841,7 +6205,7 @@ function scheduleDeferredChromeRebind(ctx: any, delayMs = 0): void {
 	unrefTimer(timer);
 }
 
-let TOOL_RULE = toolBranchRgbAnsi(DARK_FALLBACK_GRAY.branch);
+let TOOL_RULE = toolBranchRgbAnsi(64);
 let FG_SAFE_MUTED = "\x1b[38;2;139;148;158m";
 let FG_STRIPE = "\x1b[38;2;40;40;40m";
 
@@ -5936,8 +6300,8 @@ function rgbToBgAnsi(c: { r: number; g: number; b: number }): string {
 // Diff row tints: how far each background moves from the surface toward the theme's diff color.
 // Light themes need less, because the same share of a mid-tone color reads stronger on white.
 const DIFF_TINT = {
-	dark: { line: { add: 0.2, del: 0.17 }, word: { add: 0.36, del: 0.32 }, gutter: { add: 0.12, del: 0.1 } },
-	light: { line: { add: 0.16, del: 0.13 }, word: { add: 0.3, del: 0.26 }, gutter: { add: 0.1, del: 0.08 } },
+	dark: { line: { add: 0.18, del: 0.15 }, word: { add: 0.34, del: 0.30 }, gutter: { add: 0.11, del: 0.09 } },
+	light: { line: { add: 0.14, del: 0.12 }, word: { add: 0.28, del: 0.24 }, gutter: { add: 0.09, del: 0.07 } },
 } as const;
 
 /** The color a diff row is drawn on: the terminal background, or pi's tool panel in `default` tool style. */
@@ -6023,42 +6387,62 @@ function autoDeriveBgFromTheme(theme: any): void {
 // updates don't clobber their config.
 const _explicitFgFields = new Set<"fgAdd" | "fgDel" | "fgDim" | "fgLnum" | "fgRule" | "fgStripe" | "fgSafeMuted">();
 
-// Original Claude-Code-style palette captured at module-load so we can
-// restore it when the user toggles themeAdaptive off at runtime.
-const _claudeStyleDefaults = {
-	BORDER_COLOR: "\x1b[38;5;238m",
-	WORKED_LINE_FG: "\x1b[38;2;140;140;140m",
-	CODE_BLOCK_LANG_FG: "\x1b[38;2;95;95;95m",
-	TOOL_RULE: toolBranchRgbAnsi(DARK_FALLBACK_GRAY.branch),
-	FG_DIM: "\x1b[38;2;80;80;80m",
-	FG_LNUM: "\x1b[38;2;100;100;100m",
-	FG_RULE: "\x1b[38;2;50;50;50m",
-	FG_STRIPE: "\x1b[38;2;40;40;40m",
-	FG_SAFE_MUTED: "\x1b[38;2;139;148;158m",
-	FG_ADD: "\x1b[38;2;100;180;120m",
-	FG_DEL: "\x1b[38;2;200;100;100m",
-	TOOL_STATUS_SUCCESS: "\x1b[32m",
-	TOOL_STATUS_ERROR: "\x1b[31m",
-	TOOL_STATUS_PENDING: "\x1b[90m",
-};
+// Dual dark/light fixed Claude-Code-style palettes used when themeAdaptive=false.
+const _claudePalettes = {
+	dark: {
+		FG_DIM: "\x1b[38;2;108;110;116m",
+		FG_LNUM: "\x1b[38;2;100;102;108m",
+		FG_RULE: "\x1b[38;2;58;60;66m",
+		FG_STRIPE: "\x1b[38;2;46;48;54m",
+		FG_SAFE_MUTED: "\x1b[38;2;139;148;158m",
+		FG_ADD: "\x1b[38;2;106;178;126m",
+		FG_DEL: "\x1b[38;2;214;106;112m",
+		TOOL_STATUS_ACTIVE: "\x1b[38;2;215;119;87m",
+		TOOL_STATUS_SUCCESS: "\x1b[38;2;106;168;122m",
+		TOOL_STATUS_ERROR: "\x1b[38;2;228;102;108m",
+		TOOL_STATUS_PENDING: "\x1b[38;2;120;122;128m",
+		USER_PROMPT_MARK_FG: "\x1b[38;2;215;119;87m",
+		ASSISTANT_DOT_FG: "\x1b[38;2;226;224;220m",
+	},
+	light: {
+		FG_DIM: "\x1b[38;2;112;114;120m",
+		FG_LNUM: "\x1b[38;2;122;124;130m",
+		FG_RULE: "\x1b[38;2;196;198;202m",
+		FG_STRIPE: "\x1b[38;2;212;214;218m",
+		FG_SAFE_MUTED: "\x1b[38;2;100;104;112m",
+		FG_ADD: "\x1b[38;2;46;126;78m",
+		FG_DEL: "\x1b[38;2;188;58;66m",
+		TOOL_STATUS_ACTIVE: "\x1b[38;2;190;84;46m",
+		TOOL_STATUS_SUCCESS: "\x1b[38;2;54;134;84m",
+		TOOL_STATUS_ERROR: "\x1b[38;2;198;48;56m",
+		TOOL_STATUS_PENDING: "\x1b[38;2;138;140;146m",
+		USER_PROMPT_MARK_FG: "\x1b[38;2;190;84;46m",
+		ASSISTANT_DOT_FG: "\x1b[38;2;28;30;34m",
+	},
+} as const;
 
-function resetThemePalette(): void {
-	BORDER_COLOR = _claudeStyleDefaults.BORDER_COLOR;
-	WORKED_LINE_FG = _claudeStyleDefaults.WORKED_LINE_FG;
-	CODE_BLOCK_LANG_FG = _claudeStyleDefaults.CODE_BLOCK_LANG_FG;
-	applyToolBranchColor();
-	TOOL_STATUS_SUCCESS = _claudeStyleDefaults.TOOL_STATUS_SUCCESS;
-	TOOL_STATUS_ERROR = _claudeStyleDefaults.TOOL_STATUS_ERROR;
-	TOOL_STATUS_PENDING = _claudeStyleDefaults.TOOL_STATUS_PENDING;
-	if (!_explicitFgFields.has("fgDim")) FG_DIM = _claudeStyleDefaults.FG_DIM;
-	if (!_explicitFgFields.has("fgLnum")) FG_LNUM = _claudeStyleDefaults.FG_LNUM;
-	if (!_explicitFgFields.has("fgRule")) FG_RULE = _claudeStyleDefaults.FG_RULE;
-	if (!_explicitFgFields.has("fgStripe")) FG_STRIPE = _claudeStyleDefaults.FG_STRIPE;
-	if (!_explicitFgFields.has("fgSafeMuted")) FG_SAFE_MUTED = _claudeStyleDefaults.FG_SAFE_MUTED;
-	if (!_explicitFgFields.has("fgAdd")) FG_ADD = _claudeStyleDefaults.FG_ADD;
-	if (!_explicitFgFields.has("fgDel")) FG_DEL = _claudeStyleDefaults.FG_DEL;
+function applyFixedClaudePalette(theme?: any): void {
+	const p = theme && isLightThemeBackground(theme) ? _claudePalettes.light : _claudePalettes.dark;
+	applyToolBranchColor(theme);
+	TOOL_STATUS_ACTIVE = p.TOOL_STATUS_ACTIVE;
+	TOOL_STATUS_SUCCESS = p.TOOL_STATUS_SUCCESS;
+	TOOL_STATUS_ERROR = p.TOOL_STATUS_ERROR;
+	TOOL_STATUS_PENDING = p.TOOL_STATUS_PENDING;
+	USER_PROMPT_MARK_FG = p.USER_PROMPT_MARK_FG;
+	ASSISTANT_DOT_FG = p.ASSISTANT_DOT_FG;
+	if (!_explicitFgFields.has("fgDim")) FG_DIM = p.FG_DIM;
+	if (!_explicitFgFields.has("fgLnum")) FG_LNUM = p.FG_LNUM;
+	if (!_explicitFgFields.has("fgRule")) FG_RULE = p.FG_RULE;
+	if (!_explicitFgFields.has("fgStripe")) FG_STRIPE = p.FG_STRIPE;
+	if (!_explicitFgFields.has("fgSafeMuted")) FG_SAFE_MUTED = p.FG_SAFE_MUTED;
+	if (!_explicitFgFields.has("fgAdd")) FG_ADD = p.FG_ADD;
+	if (!_explicitFgFields.has("fgDel")) FG_DEL = p.FG_DEL;
 	DIVIDER = `${FG_RULE}│${D_RST}`;
 	DEFAULT_DIFF_COLORS = { fgAdd: FG_ADD, fgDel: FG_DEL, fgCtx: FG_DIM };
+}
+
+function resetThemePalette(theme?: any): void {
+	applyFixedClaudePalette(theme);
 }
 
 function applyThemePaletteIfNeeded(theme: any): void {
@@ -6086,7 +6470,7 @@ function applyThemePaletteIfNeeded(theme: any): void {
 	_themePaletteCacheFingerprint = fingerprint;
 
 	if (!themeAdaptiveEnabled()) {
-		applyToolBranchColor(theme);
+		applyFixedClaudePalette(theme);
 		_diffOnLightBg = isLightThemeBackground(theme);
 		if (!hasExplicitBgConfig) {
 			autoDeriveBgFromTheme(theme);
@@ -6096,29 +6480,35 @@ function applyThemePaletteIfNeeded(theme: any): void {
 		return;
 	}
 
-	const borderMuted = safeFgAnsi(theme, "borderMuted");
-	const muted = safeFgAnsi(theme, "muted");
-	const dim = safeFgAnsi(theme, "dim") ?? muted;
+	const light = isLightThemeBackground(theme);
+	const defaults = terminalDefaultColors(theme);
+	const surface = defaults?.background ?? (light ? LIGHT_FALLBACK_BG : DARK_FALLBACK_BG);
+	const p = light ? _claudePalettes.light : _claudePalettes.dark;
 
-	// User box, code fences, thinking/thought text, and ├ └ │ all follow branch chrome.
+	// Sync 4-tier neutral chrome hierarchy (hairline, meta, secondary, emphasis).
 	applyToolBranchColor(theme);
 
-	const chromeFg = BORDER_COLOR;
+	// 3-tier status semantics: active uses theme accent, error keeps full punch,
+	// completed success is softened toward surface so it doesn't overpower prose.
+	TOOL_STATUS_ACTIVE = safeFgAnsi(theme, "accent") ?? safeFgAnsi(theme, "borderAccent") ?? safeFgAnsi(theme, "success") ?? p.TOOL_STATUS_ACTIVE;
+	TOOL_STATUS_ERROR = safeFgAnsi(theme, "error") ?? p.TOOL_STATUS_ERROR;
+	TOOL_STATUS_PENDING = META_FG;
+	const rawSuccessAnsi = safeFgAnsi(theme, "success");
+	const successRgb = themeTokenRgb(theme, "success") ?? (rawSuccessAnsi ? parseAnsiRgb(rawSuccessAnsi) : null);
+	TOOL_STATUS_SUCCESS = successRgb
+		? rgbFgAnsi(theme, softenSemanticRgb(successRgb, surface, light ? 0.62 : 0.58, 3.0))
+		: (rawSuccessAnsi ?? p.TOOL_STATUS_SUCCESS);
 
-	// Grouped-tool status counts follow the same semantic theme colors as regular tool dots.
-	TOOL_STATUS_SUCCESS = safeFgAnsi(theme, "success") ?? TOOL_STATUS_SUCCESS;
-	TOOL_STATUS_ERROR = safeFgAnsi(theme, "error") ?? TOOL_STATUS_ERROR;
-	const thinking = safeFgAnsi(theme, "thinkingText");
-	TOOL_STATUS_PENDING = dim ?? muted ?? thinking ?? TOOL_STATUS_PENDING;
+	USER_PROMPT_MARK_FG = safeFgAnsi(theme, "accent") ?? safeFgAnsi(theme, "borderAccent") ?? chromeAnsi(theme, "emphasis");
+	ASSISTANT_DOT_FG = safeFgAnsi(theme, "text") ?? chromeAnsi(theme, "emphasis");
 
 	// Diff support text colors. These are user-overridable via diffColors.* so
 	// we only touch the ones not explicitly set.
-	if (!_explicitFgFields.has("fgDim") && muted) FG_DIM = muted;
-	if (!_explicitFgFields.has("fgLnum") && muted) FG_LNUM = muted;
-	const ruleChrome = chromeFg ?? borderMuted;
-	if (!_explicitFgFields.has("fgRule") && ruleChrome) FG_RULE = ruleChrome;
-	if (!_explicitFgFields.has("fgStripe") && ruleChrome) FG_STRIPE = ruleChrome;
-	if (!_explicitFgFields.has("fgSafeMuted") && muted) FG_SAFE_MUTED = muted;
+	if (!_explicitFgFields.has("fgDim")) FG_DIM = META_FG;
+	if (!_explicitFgFields.has("fgLnum")) FG_LNUM = META_FG;
+	if (!_explicitFgFields.has("fgRule")) FG_RULE = BORDER_COLOR;
+	if (!_explicitFgFields.has("fgStripe")) FG_STRIPE = BORDER_COLOR;
+	if (!_explicitFgFields.has("fgSafeMuted")) FG_SAFE_MUTED = META_FG;
 
 	DIVIDER = `${FG_RULE}│${D_RST}`;
 
@@ -6128,7 +6518,7 @@ function applyThemePaletteIfNeeded(theme: any): void {
 		autoDeriveBgFromTheme(theme);
 		autoDerivePending = false;
 	} else if (themeAdaptiveEnabled()) {
-		_diffOnLightBg = isLightThemeBackground(theme);
+		_diffOnLightBg = light;
 	}
 	syncDiffShikiTheme(theme);
 }
@@ -9406,9 +9796,10 @@ export default function (pi: ExtensionAPI) {
 					const statusAnsi = safeFgAnsi(theme, statusKey) ?? safeFgAnsi(theme, "muted");
 					// Print a short preview of what we derived.
 					const preview = [
-						`outlines    : ${chromeAnsi(theme, "outline")}╭─ User ──\x1b[39m (user box, code fences)`,
-						`connectors  : ${chromeAnsi(theme, "branch")}├ └ │\x1b[39m (faint, fixed contrast on the terminal background)`,
-						`muted text  : ${safeFgAnsi(theme, "muted") ? `${safeFgAnsi(theme, "muted")}example dim text\x1b[39m` : "(unchanged)"}`,
+						`hairline    : ${chromeAnsi(theme, "hairline")}├ └ │\x1b[39m (branches, code rails, rules)`,
+						`meta        : ${chromeAnsi(theme, "meta")}Turn took · (ctrl+o)\x1b[39m (elapsed, hints, lang labels)`,
+						`secondary   : ${chromeAnsi(theme, "secondary")}Thinking & settled summaries\x1b[39m`,
+						`emphasis    : ${chromeAnsi(theme, "emphasis")}● Reply & hover focus\x1b[39m`,
 						`diff add    : ${safeFgAnsi(theme, "toolDiffAdded") ? `${safeFgAnsi(theme, "toolDiffAdded")}+ added line\x1b[39m` : "(unchanged)"}`,
 						`diff del    : ${safeFgAnsi(theme, "toolDiffRemoved") ? `${safeFgAnsi(theme, "toolDiffRemoved")}- removed line\x1b[39m` : "(unchanged)"}`,
 						`spinner verb: ${verbAnsi ? `${verbAnsi}Cooking…\x1b[39m` : "(unchanged)"} (key: ${verbKey})`,
@@ -9444,7 +9835,7 @@ export default function (pi: ExtensionAPI) {
 			if (effective) {
 				if (ctx.hasUI) applyThemePaletteIfNeeded(ctx.ui.theme);
 			} else {
-				resetThemePalette();
+				resetThemePalette(ctx.hasUI ? ctx.ui.theme : _lastSeenTheme);
 			}
 			bumpToolBranchVisualEpoch();
 			if (ctx.hasUI) {
