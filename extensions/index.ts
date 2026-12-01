@@ -1905,6 +1905,28 @@ function formatTodoOverlayLines(lines: string[], width: number): string[] {
 	});
 }
 
+// Sakura Macaron's mirrored pink-to-sky gradient on the Codemode title.
+const SAKURA_TITLE_STOPS = [
+	{ r: 242, g: 167, b: 198 }, { r: 252, g: 201, b: 185 }, { r: 239, g: 195, b: 230 },
+	{ r: 199, g: 184, b: 245 }, { r: 159, g: 211, b: 242 },
+];
+const codemodeTitleCache = new Map<string, string>();
+
+function sakuraCodemodeTitle(text: string, theme: Theme): string {
+	if (process.env.NO_COLOR) return text;
+	const key = `${theme.getColorMode()}|${text}`;
+	const cached = codemodeTitleCache.get(key);
+	if (cached) return cached;
+	let result = "";
+	for (let i = 0; i < text.length; i++) {
+		const position = Math.min(i, text.length - 1 - i) * 2 / (text.length - 1) * (SAKURA_TITLE_STOPS.length - 1);
+		const stop = Math.min(Math.floor(position), SAKURA_TITLE_STOPS.length - 2);
+		const color = mixThemeRgb(SAKURA_TITLE_STOPS[stop], SAKURA_TITLE_STOPS[stop + 1], position - stop);
+		result += text[i] === " " ? " " : rgbFgAnsi(theme, color) + text[i];
+	}
+	return touchCache(codemodeTitleCache, key, result + "\x1b[39m");
+}
+
 function patchGlobalToolBorders(): void {
 	const proto = Container.prototype as any;
 	if (proto[PATCH_FLAG]) return;
@@ -1961,7 +1983,7 @@ function patchGlobalToolBorders(): void {
 		const spacerLine = " ".repeat(width);
 		let result: string[];
 
-		if (toolBackgroundMode === "outlines") {
+		if (toolBackgroundMode === "outlines" && this.toolName !== "codemode") {
 			const ruleWidth = Math.max(1, width);
 			const framed = core.length > 0 ? [borderLine(ruleWidth), ...core, borderLine(ruleWidth)] : [];
 			result = [spacerLine, ...framed, ...imageLines];
@@ -4681,7 +4703,7 @@ function patchToolExecutionRenderers(): void {
 				renderApplyPatchCall(args, theme, ctx, (path: string) => shortPath(ctx.cwd ?? process.cwd(), path));
 		}
 		if (toolName === "codemode") {
-			return (args: any, theme: Theme, ctx: any) => renderCodeCall(getStringArg(args, "code"), theme, ctx, "Codemode", "javascript");
+			return (args: any, theme: Theme, ctx: any) => renderCodeCall(getStringArg(args, "code"), theme, ctx, "javascript");
 		}
 		if (toolName === "fabric_exec") {
 			// Fabric selects one kernel per tool definition and records it in completed results for replay.
@@ -8265,14 +8287,21 @@ function renderFabricCall(args: any, kernel: string, theme: Theme, ctx: any): Co
 		try { display = JSON.parse(display); } catch { /* Incomplete streamed labels are still readable as text. */ }
 	}
 	const title = getStringArg(display, "name", "description") || (typeof args?.display === "string" ? args.display : "");
-	return renderCodeCall(typeof code === "string" ? code : "", theme, ctx, "Fabric", kernel, summarizeText(title, 72));
+	return renderCodeCall(typeof code === "string" ? code : "", theme, ctx, kernel, "Fabric", summarizeText(title, 72));
 }
 
-function renderCodeCall(source: string, theme: Theme, ctx: any, label: string, language: string, summary = ""): Container {
+function renderCodeCall(source: string, theme: Theme, ctx: any, language: string, label?: string, summary = ""): Container {
 	syncToolCallStatus(ctx);
 	const component = ctx.lastComponent instanceof Container ? ctx.lastComponent : new Container();
 	component.clear();
-	component.addChild(makeText(undefined, toolHeader(label, summary, theme, toolStatusDot(ctx, theme), liveLineCountTrailing(ctx, theme))));
+	const trailing = liveLineCountTrailing(ctx, theme);
+	if (label) {
+		component.addChild(makeText(undefined, toolHeader(label, summary, theme, toolStatusDot(ctx, theme), trailing)));
+	} else {
+		applyThemePaletteIfNeeded(theme);
+		const status = ctx.isPartial ? "◆ CODEMODE · RUNNING" : ctx.isError ? "× CODEMODE · FAILED" : "✓ CODEMODE · COMPLETE";
+		component.addChild(makeText(undefined, branchLead(sakuraCodemodeTitle(status, theme) + trailing, false, theme)));
+	}
 	const code = source.replace(/\r/g, "").trimEnd();
 	if (code && (ctx.expanded || codemodePreviewLimit() > 0)) {
 		component.addChild(new CodemodePreview(codemodeCode(code, language, theme, ctx), !!ctx.expanded, theme));

@@ -319,9 +319,10 @@ try {
 		isError: false,
 	}, false);
 	const screen = fullscreen(component);
-	const lines = () => component.render(80).map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+	const lines = () => component.render(80).map((line) => line.replace(/\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07/g, ""));
 	const outputCount = () => lines().filter((line) => line.includes("codemode-output-")).length;
 	assert.equal(outputCount(), 0);
+	assert.equal(lines().find((line) => line.trim())?.trim(), "└ ✓ CODEMODE · COMPLETE");
 	assert.ok(lines().some((line) => line.trim() === "✓ read a.txt"));
 	for (const expanded of [true, false]) {
 		screen.frame();

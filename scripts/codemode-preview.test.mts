@@ -66,6 +66,24 @@ function row(code = script, finished: any = result(), complete = true) {
 	component.updateResult(finished, false);
 	return component;
 }
+for (const style of ["transparent", "default", "outlines"]) {
+	test(`Codemode shows a borderless status heading with ${style} tool backgrounds`, () => {
+		settings(undefined, { toolBackground: style });
+		const component = toolRow("codemode", { code: 'text("桜");' });
+		for (const status of ["◆ CODEMODE · RUNNING", "✓ CODEMODE · COMPLETE", "× CODEMODE · FAILED"]) {
+			if (status !== "◆ CODEMODE · RUNNING") component.updateResult(result("桜", status === "× CODEMODE · FAILED"));
+			for (const width of [29, 80]) {
+				const raw = component.render(width) as string[];
+				assert.ok(raw.every((line) => visibleWidth(line) <= width));
+				const lines = visible(component, width);
+				assert.equal(lines[0], `└ ${status}`);
+				assert.ok(lines.includes('└ text("桜");'));
+				assert.ok(lines.every((line) => !/[╭╮╰╯┃│─]/.test(line)));
+			}
+		}
+	});
+}
+
 const codeLines = (lines: string[]) => lines.filter((line) => line.includes('text("code-'));
 const outputLines = (lines: string[]) => lines.filter((line) => /output-\d/.test(line));
 
@@ -344,10 +362,10 @@ test("live and replayed Codemode rows show icon-first bold names and fold only t
 	component.updateResult(result("script output", false, details));
 	for (const expanded of [false, true, false]) {
 		component.setExpanded(expanded);
-		const lines = visible(component);
-		assert.deepEqual(lines.slice(1, 5), [`└ ${code}`, "✓ read a.txt", "✗ read b.txt", "⊘ bash"]);
-		assert.match(lines[5], /Output · Completed · 0.1s/);
-		assert.deepEqual(lines.slice(6), expanded ? ["script output"] : []);
+		const lines = visible(component).slice(1);
+		assert.deepEqual(lines.slice(0, 4), [`└ ${code}`, "✓ read a.txt", "✗ read b.txt", "⊘ bash"]);
+		assert.match(lines[4], /Output · Completed · 0.1s/);
+		assert.deepEqual(lines.slice(5), expanded ? ["script output"] : []);
 		const rendered = component.render(100) as string[];
 		for (const name of ["read", "bash"]) {
 			const matches = rendered.filter((line) => plain(line).includes(name));
