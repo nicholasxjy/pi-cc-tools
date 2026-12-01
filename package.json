@@ -56,7 +56,8 @@
   },
   "dependencies": {
     "@shikijs/cli": "^4.0.2",
-    "diff": "^9.0.0"
+    "diff": "^9.0.0",
+    "partial-json": "0.1.7"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

@@ -43,7 +43,7 @@ While a tool runs, the working line names it: `Running npm test…`, `Reading st
 
 ## Bash labels
 
-With labels on, a bash row shows what the command is for instead of the command itself: `Bash Run the test suite` rather than `Bash python3 -m unittest -q 2>&1 | tail -4`. The label is plain text, so it reads differently from a command. Click the row or press `Ctrl+O` to see the full command and its output.
+A labelled Bash row shows its purpose in the heading and the command on the line below. Multi-line scripts preview their first line and line count by default. Click the row or press `Ctrl+O` to see more source and output.
 
 ![Labelled bash rows, and one clicked open to show its command](https://raw.githubusercontent.com/FammasMaz/pi-cc-tools/master/docs/media/bash-labels.gif)
 
@@ -135,7 +135,7 @@ Settings are read from `.pi/settings.json` in the project and from the agent set
 
 The screenshots on this page use `"toolBackground": "transparent"`.
 
-Codemode starts with `└` and a Sakura-gradient status heading on its own line. The heading shows whether the script is running, complete or failed. The script appears first, followed by its tool calls in invocation order. Each call starts with its status (… running, ✓ succeeded, ✗ failed, ⊘ cancelled), followed by the bold tool name and arguments. The script’s own output is folded below the list. Click the output row or press `Ctrl+O` to expand or collapse it. The `codemodePreviewLines` setting controls how many wrapped lines of source appear in the collapsed view.
+Codemode’s Sakura-gradient status heading aligns with other tool headings. The heading shows whether the script is running, complete or failed. The script appears first, followed by its tool calls in invocation order. Each call starts with its status (… running, ✓ succeeded, ✗ failed, ⊘ cancelled), followed by the bold tool name and arguments. The row ends with the call’s recorded duration as soon as the call finishes (for example, `28ms` or `1.2s`). Bash calls show the recorded shell command below their heading. Pi limits nested argument previews to 200 characters, so long commands can end in `...`. The script’s own output is folded below the list. Click the output row or press `Ctrl+O` to expand or collapse it. The `codemodePreviewLines` setting controls how many wrapped lines of source appear in the collapsed view.
 
 The `fabric_exec` tool from [pi-fabric](https://github.com/fabric-runtime/pi-fabric) gets a standalone row with the same status dot and result indentation as other tools. Fabric’s compact view shows the run title, objective and nested tool activity. Click or press `Ctrl+O` to see the full transcript, including the program and available tool previews. The program uses TypeScript or Python syntax colors and has no line-number gutter. Fabric’s `ui.toolDisplay` controls its collapsed view. Load this extension before Fabric to use VS Code Light+ and Dark+ for Fabric edit diffs and code previews as pi switches modes. An explicit `CODE_PREVIEW_THEME` or Fabric `codePreview.shikiTheme` takes precedence. When a session has no Fabric renderer available, the row uses `codemodePreviewLines` for its script and output previews.
 
@@ -167,7 +167,7 @@ Codemode scripts use pi's built-in JavaScript syntax highlighting. Each streamed
 | --- | --- | --- |
 | `bashIntent` | `model` (since 1.0.112) | Labels on bash rows in place of the command. `model` (the model writes them; changes the bash tool and its instructions), `local` (Apple's on-device model writes them on this Mac), or `off` for plain commands as before 1.0.112. `true` means `model`. Applies on the next start or `/reload` |
 | `bashCollapsedLines` | `10` | Output lines shown for a collapsed bash row |
-| `bashCommandPreviewLines` | `0` | Lines of a multi-line command shown under a running or failed bash row. `Ctrl+O` always shows the whole command |
+| `bashCommandPreviewLines` | `0` | Lines of a multi-line Bash command to preview. At `0`, rows with a purpose or file target show one command line. `Ctrl+O` expands the source |
 | `liveToolPreview` | `false` | Show the latest output lines under a running tool |
 | `liveToolPreviewLines` | `5` | Lines in that live preview |
 | `diffCollapsedLines` | `24` | Diff lines shown before a diff collapses |

@@ -79,6 +79,7 @@ interface TuiMouseEventResult {
 type MouseLayoutEntry = { component?: any; height: number; top: number };
 
 import * as Diff from "diff";
+import { parse as parsePartialJson } from "partial-json";
 import type { BundledLanguage, BundledTheme } from "shiki";
 
 import {
@@ -195,7 +196,7 @@ interface SettingsFile {
 	 */
 	bashIntent?: boolean | "off" | "model" | "local";
 	bashCollapsedLines?: number;
-	/** Verbatim script lines shown while bash is running or after failure. Defaults to 0. */
+	/** Maximum script preview lines when collapsed. A labelled row always shows the command's first line. */
 	bashCommandPreviewLines?: number;
 	/** Show a small live output preview while tools are still running. Defaults to false. */
 	liveToolPreview?: boolean;
@@ -5631,27 +5632,29 @@ function bashOutputMode(): "opencode" | "summary" | "preview" {
 	return getMode(readSettings().bashOutputMode, ["opencode", "summary", "preview"] as const, "opencode");
 }
 
-// Off by default: the header already names the command, and repeating a long script under
-// it while it runs made the transcript busy. Ctrl+O still shows the whole command.
+// Extra source lines are opt-in. A row whose header describes the action gets one command line by default.
 function bashCommandPreviewLimit(): number {
 	const value = readSettings().bashCommandPreviewLines;
 	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 }
 
-function renderBashCommandBlock(
-	command: string,
-	expanded: boolean,
-	theme: Theme,
-): string {
-	const presentation = cachedBashPresentation(command);
-	const limit = bashCommandPreviewLimit();
-	if (!expanded && (limit === 0 || presentation.sourceLineCount < 2)) return "";
-	const sourceLimit = expandedPreviewLimit();
-	const lines = expanded ? presentation.sourceLines.slice(0, sourceLimit) : buildBashPreview(presentation.sourceLines, limit);
-	if (lines.length === 0) return "";
-	if (expanded && presentation.sourceLines.length > sourceLimit) {
-		lines.push(`... ${presentation.sourceLines.length - sourceLimit} more command lines`);
+function bashCommandLines(presentation: BashCommandPresentation, expanded: boolean, commandInHeader: boolean): string[] {
+	const { sourceLines, sourceLineCount } = presentation;
+	if (!expanded) {
+		const limit = bashCommandPreviewLimit();
+		if (!commandInHeader && (limit <= 1 || sourceLineCount === 1)) {
+			return [sourceLineCount === 1 ? sourceLines[0] : `${sourceLines[0]} · ${sourceLineCount} lines`];
+		}
+		return sourceLineCount > 1 ? buildBashPreview(sourceLines, limit) : [];
 	}
+	const limit = expandedPreviewLimit();
+	const lines = sourceLines.slice(0, limit);
+	if (lines.length && sourceLineCount > limit) lines.push(`... ${sourceLineCount - limit} more command lines`);
+	return lines;
+}
+
+function renderBashCommandBlock(presentation: BashCommandPresentation, expanded: boolean, theme: Theme, commandInHeader: boolean): string {
+	const lines = bashCommandLines(presentation, expanded, commandInHeader);
 	const body = lines.map((line) => theme.fg("accent", line || " ")).join("\n");
 	// The command itself, not a status line: keep its color.
 	return expanded ? withBranch(body, theme, false, true, false) : withClippedBranch(body, theme, true, false);
@@ -8300,7 +8303,7 @@ function renderCodeCall(source: string, theme: Theme, ctx: any, language: string
 	} else {
 		applyThemePaletteIfNeeded(theme);
 		const status = ctx.isPartial ? "◆ CODEMODE · RUNNING" : ctx.isError ? "× CODEMODE · FAILED" : "✓ CODEMODE · COMPLETE";
-		component.addChild(makeText(undefined, branchLead(sakuraCodemodeTitle(status, theme) + trailing, false, theme)));
+		component.addChild(makeText(undefined, sakuraCodemodeTitle(status, theme) + trailing));
 	}
 	const code = source.replace(/\r/g, "").trimEnd();
 	if (code && (ctx.expanded || codemodePreviewLimit() > 0)) {
@@ -8309,7 +8312,7 @@ function renderCodeCall(source: string, theme: Theme, ctx: any, language: string
 	return component;
 }
 
-type CodemodeCall = { name: string; args?: string; status: "ok" | "running" | "error" | "cancelled" };
+type CodemodeCall = { name: string; args?: string; status: "ok" | "running" | "error" | "cancelled"; durationMs?: number };
 const codemodeCallStatus = {
 	ok: ["success", "✓"],
 	running: ["warning", "…"],
@@ -8317,14 +8320,38 @@ const codemodeCallStatus = {
 	cancelled: ["muted", "⊘"],
 } as const;
 
+function codemodeBashArgs(raw: string): { command: string; label: string } | undefined {
+	if (!raw.startsWith("{")) return;
+	try {
+		// Pi caps the JSON preview at 200 characters, sometimes inside the command string.
+		const args = raw.endsWith("...") ? parsePartialJson(raw) : JSON.parse(raw);
+		if (typeof args?.command === "string") {
+			return { command: codemodeDisplayText(args.command), label: cleanIntentLabel(args.displaySummary) };
+		}
+	} catch { /* Older records can contain plain display text. */ }
+}
+
 function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded: boolean, theme: Theme): void {
 	for (const call of calls) {
 		if (!call || typeof call.name !== "string") continue;
 		const [color, icon] = codemodeCallStatus[call.status] ?? ["muted", "?"];
-		const args = typeof call.args === "string" ? codemodeDisplayText(call.args) : "";
+		const raw = typeof call.args === "string" ? call.args : "";
+		const bash = call.name === "bash" ? codemodeBashArgs(raw) : undefined;
+		const args = bash?.label ?? codemodeDisplayText(raw);
 		const name = theme.fg("toolTitle", theme.bold(codemodeDisplayText(call.name)));
 		const summary = args ? ` ${theme.fg("muted", expanded ? args : summarizeText(args, 80))}` : "";
-		component.addChild(makeText(undefined, branchIndent(`${theme.fg(color, icon)} ${name}${summary}`, false, theme)));
+		let line = `${theme.fg(color, icon)} ${name}${summary}`;
+		const ms = call.durationMs;
+		if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) {
+			const duration = ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+			line += theme.fg("dim", ` · ${duration}`);
+		}
+		component.addChild(makeText(undefined, branchIndent(line, false, theme)));
+		if (bash?.command) {
+			const source = bashCommandLines(cachedBashPresentation(bash.command), expanded, false);
+			const body = source.map((part) => BRANCH_INDENT + branchIndent(theme.fg("accent", part || " "), false, theme)).join("\n");
+			component.addChild(makeText(undefined, expanded ? body : body.replaceAll(WRAP_MARK, CLIP_MARK)));
+		}
 	}
 }
 
@@ -10206,11 +10233,12 @@ export default function (pi: ExtensionAPI) {
 			syncBashDuration(ctx);
 			const rewrite = ensureRtkRewriteForContext(ctx, args);
 			const command = typeof args.command === "string" ? args.command : "";
-			const fileEdit = ctx.argsComplete === true || ctx.executionStarted === true ? cachedBashFileEdit(command) : undefined;
+			// While arguments stream every delta is a new command string. Cache only settled ones.
+			const settled = ctx.argsComplete === true || ctx.executionStarted === true;
+			const presentation = settled ? cachedBashPresentation(command) : buildBashCommandPresentation(command);
+			const fileEdit = settled ? cachedBashFileEdit(command) : undefined;
 			if (fileEdit) {
-				const status = ctx?.state?._toolStatus;
-				const showCommand = status === "error" || ctx.expanded === true;
-				const commandBlock = showCommand ? renderBashCommandBlock(command, ctx.expanded === true, theme) : "";
+				const commandBlock = renderBashCommandBlock(presentation, ctx.expanded === true, theme, false);
 				const rowCwd = ctx.cwd ?? cwd;
 				const trailing = bashHeaderTrailing(ctx, theme);
 				const header = bashFileEditHeader(fileEdit, ctx.state?._bashFileEdits, theme, rowCwd, (path) => shortPath(rowCwd, path), toolStatusDot(ctx, theme), "");
@@ -10218,17 +10246,12 @@ export default function (pi: ExtensionAPI) {
 				const withIntent = `${header}${label ? theme.fg("text", ` — ${label}`) : ""}${trailing}`;
 				return makeText(ctx.lastComponent, commandBlock ? `${withIntent}\n${commandBlock}` : withIntent);
 			}
-			// While the arguments still stream every delta is a new command string; cache only settled ones.
-			const presentation = ctx.argsComplete === true || ctx.executionStarted === true
-				? cachedBashPresentation(command)
-				: buildBashCommandPresentation(command);
 			const summary = stableCallSummary(ctx, "_bashHeadline", () => presentation.headline);
 			const rtkBadge = rewrite ? theme.fg("muted", " (RTK)") : "";
 			const status = ctx?.state?._toolStatus;
-			const showCommand = ctx.argsComplete === true && (status === "pending" || status === "error" || ctx.expanded === true);
-			const commandBlock = showCommand ? renderBashCommandBlock(command, ctx.expanded === true, theme) : "";
-			// With a label, the row shows it in place of the command; expanding shows the command.
 			const label = bashIntentLabel(args, ctx);
+			const showCommand = label || ctx.expanded === true || (ctx.argsComplete === true && (status === "pending" || status === "error"));
+			const commandBlock = command && showCommand ? renderBashCommandBlock(presentation, ctx.expanded === true, theme, !label) : "";
 			const headerSummary = label || (ctx.expanded === true && commandBlock ? describeBashSource(presentation) : summary);
 			const header = toolHeader(
 				"Bash",

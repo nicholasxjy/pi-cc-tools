@@ -56,7 +56,7 @@ test("bash accepts optional user-facing intent without changing command executio
 });
 
 
-test("a labelled bash row shows the label in place of the command; expanding shows the command", () => {
+test("a labelled bash row shows the command below its label before and after completion", () => {
 	const row = new ToolExecutionComponent(
 		"bash",
 		"bash-intent-row",
@@ -67,17 +67,19 @@ test("a labelled bash row shows the label in place of the command; expanding sho
 		cwd,
 	) as any;
 	row.setArgsComplete();
+	row.markExecutionStarted();
+	assert.match(row.render(100).map(plain).join("\n"), /├ npm test/);
 	row.updateResult({ content: [{ type: "text", text: "pass" }], details: undefined, isError: false }, false);
 	const collapsed = row.render(100).map(plain).join("\n");
 	assert.match(collapsed, /● Bash Check the test suite/);
-	assert.doesNotMatch(collapsed, /npm test/, "the command is hidden while collapsed");
+	assert.match(collapsed, /├ npm test/);
 	const headerLine = row.render(100).find((line: string) => plain(line).includes("Check the test suite")) ?? "";
 	assert.ok(headerLine.includes(`${themes.theme.getFgAnsi("text")}Check the test suite`), "the label is plain text, not the command color");
 	assert.ok(!headerLine.includes(`${themes.theme.getFgAnsi("accent")}Check the test suite`));
 	row.setExpanded(true);
 	const expanded = row.render(100).map(plain).join("\n");
 	assert.match(expanded, /● Bash Check the test suite/);
-	assert.match(expanded, /npm test/, "expanding shows the command");
+	assert.equal(expanded.match(/npm test/g)?.length, 1, "the expanded command appears once");
 });
 
 test("bash rows preserve visible words while removing terminal controls and normalizing whitespace", () => {
@@ -151,6 +153,7 @@ test("Bash file-edit rows append intent without replacing their file target", ()
 	row.setArgsComplete();
 	const line = row.render(100).map(plain).find((value: string) => value.includes("Edit")) ?? "";
 	assert.match(line, /Edit \(sed\) stats\.py — Update the statistic/);
+	assert.match(row.render(100).map(plain).join("\n"), /├ sed -i\.bak/);
 });
 
 test("group summaries stay unchanged while expanded Bash rows show intent", () => {

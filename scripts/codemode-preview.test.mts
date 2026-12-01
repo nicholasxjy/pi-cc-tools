@@ -67,7 +67,7 @@ function row(code = script, finished: any = result(), complete = true) {
 	return component;
 }
 for (const style of ["transparent", "default", "outlines"]) {
-	test(`Codemode shows a borderless status heading with ${style} tool backgrounds`, () => {
+	test(`Codemode left-aligns its borderless status heading with ${style} tool backgrounds`, () => {
 		settings(undefined, { toolBackground: style });
 		const component = toolRow("codemode", { code: 'text("桜");' });
 		for (const status of ["◆ CODEMODE · RUNNING", "✓ CODEMODE · COMPLETE", "× CODEMODE · FAILED"]) {
@@ -75,9 +75,9 @@ for (const style of ["transparent", "default", "outlines"]) {
 			for (const width of [29, 80]) {
 				const raw = component.render(width) as string[];
 				assert.ok(raw.every((line) => visibleWidth(line) <= width));
-				const lines = visible(component, width);
-				assert.equal(lines[0], `└ ${status}`);
-				assert.ok(lines.includes('└ text("桜");'));
+				const lines = raw.map(plain).map((line) => line.trimEnd()).filter(Boolean);
+				assert.equal(lines[0], ` ${status}`);
+				assert.ok(lines.includes('   └ text("桜");'));
 				assert.ok(lines.every((line) => !/[╭╮╰╯┃│─]/.test(line)));
 			}
 		}
@@ -351,19 +351,19 @@ test("live and replayed Codemode rows show icon-first bold names and fold only t
 	settings(2, { liveToolPreview: true });
 	const code = 'return "source marker";';
 	const calls = [
-		{ id: "c/1", name: "read", args: "a.txt", status: "ok" },
-		{ id: "c/2", name: "read", args: "b.txt", status: "error", error: "nested failure text" },
-		{ id: "c/3", name: "bash", status: "cancelled" },
+		{ id: "c/1", name: "read", args: "a.txt", status: "ok", durationMs: 27.6 },
+		{ id: "c/2", name: "read", args: "b.txt", status: "error", error: "nested failure text", durationMs: 1234 },
+		{ id: "c/3", name: "bash", status: "cancelled", durationMs: 0 },
 	];
 	const details = { calls, callPreviews: { "c/1": "legacy child output", "c/2": "nested failure text" } };
 	const component = row(code);
-	component.updateResult({ content: [{ type: "text", text: "partial script output" }], details: { ...details, calls: [{ ...calls[0], status: "running" }, calls[1]] } }, true);
-	assert.deepEqual(visible(component).slice(1), [`└ ${code}`, "… read a.txt", "✗ read b.txt"]);
+	component.updateResult({ content: [{ type: "text", text: "partial script output" }], details: { ...details, calls: [{ ...calls[0], status: "running", durationMs: undefined }, calls[1]] } }, true);
+	assert.deepEqual(visible(component).slice(1), [`└ ${code}`, "… read a.txt", "✗ read b.txt · 1.2s"]);
 	component.updateResult(result("script output", false, details));
 	for (const expanded of [false, true, false]) {
 		component.setExpanded(expanded);
 		const lines = visible(component).slice(1);
-		assert.deepEqual(lines.slice(0, 4), [`└ ${code}`, "✓ read a.txt", "✗ read b.txt", "⊘ bash"]);
+		assert.deepEqual(lines.slice(0, 4), [`└ ${code}`, "✓ read a.txt · 28ms", "✗ read b.txt · 1.2s", "⊘ bash · 0ms"]);
 		assert.match(lines[4], /Output · Completed · 0.1s/);
 		assert.deepEqual(lines.slice(5), expanded ? ["script output"] : []);
 		const rendered = component.render(100) as string[];
@@ -373,6 +373,29 @@ test("live and replayed Codemode rows show icon-first bold names and fold only t
 		}
 		assert.ok(component.render(30).every((line: string) => visibleWidth(line) <= 30));
 	}
+});
+
+test("nested Bash shows its command below the purpose and duration in live and replayed rows", () => {
+	settings();
+	const command = 'printf "%s\\n" "two  words"\npwd';
+	const args = JSON.stringify({ displaySummary: "Check the directory", command, timeout: 10 });
+	const component = toolRow("codemode", { code: "return 1;" });
+	for (const partial of [true, false]) {
+		const call = { name: "bash", args, status: partial ? "running" : "ok", durationMs: partial ? undefined : 18 };
+		component.updateResult(result("", false, { calls: [call] }), partial);
+		for (const expanded of [false, true, false]) {
+			component.setExpanded(expanded);
+			const lines = visible(component);
+			assert.ok(lines.includes(partial ? "… bash Check the directory" : "✓ bash Check the directory · 18ms"));
+			assert.ok(lines.some((line) => line.includes('printf "%s\\n" "two  words"')));
+			assert.equal(lines.some((line) => line.endsWith("pwd")), expanded);
+			assert.ok(!lines.some((line) => line.includes('"displaySummary"')));
+		}
+	}
+	const clipped = JSON.stringify({ command: 'printf "' + "x".repeat(240) }).slice(0, 197) + "...";
+	component.updateResult(result("", false, { calls: [{ name: "bash", status: "ok", args: clipped }] }));
+	component.setExpanded(true);
+	assert.ok(visible(component, 280).some((line) => /printf "x+\.\.\.$/.test(line)));
 });
 
 test("zero source lines keep all nested calls visible and history errors are status-only", () => {
