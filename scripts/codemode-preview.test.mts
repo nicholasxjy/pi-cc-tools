@@ -375,27 +375,28 @@ test("live and replayed Codemode rows show icon-first bold names and fold only t
 	}
 });
 
-test("nested Bash shows its command below the purpose and duration in live and replayed rows", () => {
+test("nested Bash uses one summary row in live and replayed Codemode calls", () => {
 	settings();
 	const command = 'printf "%s\\n" "two  words"\npwd';
 	const args = JSON.stringify({ displaySummary: "Check the directory", command, timeout: 10 });
 	const component = toolRow("codemode", { code: "return 1;" });
 	for (const partial of [true, false]) {
 		const call = { name: "bash", args, status: partial ? "running" : "ok", durationMs: partial ? undefined : 18 };
-		component.updateResult(result("", false, { calls: [call] }), partial);
+		const nextCall = { name: "read", args: "notes.md", status: "ok" };
+		component.updateResult(result("", false, { calls: [call, nextCall] }), partial);
 		for (const expanded of [false, true, false]) {
 			component.setExpanded(expanded);
 			const lines = visible(component);
-			assert.ok(lines.includes(partial ? "… bash Check the directory" : "✓ bash Check the directory · 18ms"));
-			assert.ok(lines.some((line) => line.includes('printf "%s\\n" "two  words"')));
-			assert.equal(lines.some((line) => line.endsWith("pwd")), expanded);
-			assert.ok(!lines.some((line) => line.includes('"displaySummary"')));
+			const next = lines.indexOf("✓ read notes.md");
+			assert.equal(lines[next - 1], partial ? "… bash Check the directory" : "✓ bash Check the directory · 18ms");
 		}
 	}
 	const clipped = JSON.stringify({ command: 'printf "' + "x".repeat(240) }).slice(0, 197) + "...";
 	component.updateResult(result("", false, { calls: [{ name: "bash", status: "ok", args: clipped }] }));
 	component.setExpanded(true);
-	assert.ok(visible(component, 280).some((line) => /printf "x+\.\.\.$/.test(line)));
+	const lines = visible(component, 280);
+	assert.ok(lines.includes("✓ bash"));
+	assert.ok(!lines.some((line) => line.includes("printf")));
 });
 
 test("zero source lines keep all nested calls visible and history errors are status-only", () => {

@@ -8320,15 +8320,15 @@ const codemodeCallStatus = {
 	cancelled: ["muted", "⊘"],
 } as const;
 
-function codemodeBashArgs(raw: string): { command: string; label: string } | undefined {
-	if (!raw.startsWith("{")) return;
+function codemodeBashSummary(raw: string): string {
+	if (!raw.startsWith("{")) return codemodeDisplayText(raw);
 	try {
-		// Pi caps the JSON preview at 200 characters, sometimes inside the command string.
+		// Pi can truncate the argument preview before the closing brace.
 		const args = raw.endsWith("...") ? parsePartialJson(raw) : JSON.parse(raw);
-		if (typeof args?.command === "string") {
-			return { command: codemodeDisplayText(args.command), label: cleanIntentLabel(args.displaySummary) };
-		}
-	} catch { /* Older records can contain plain display text. */ }
+		return cleanIntentLabel(args?.displaySummary);
+	} catch {
+		return "";
+	}
 }
 
 function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded: boolean, theme: Theme): void {
@@ -8336,8 +8336,7 @@ function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded:
 		if (!call || typeof call.name !== "string") continue;
 		const [color, icon] = codemodeCallStatus[call.status] ?? ["muted", "?"];
 		const raw = typeof call.args === "string" ? call.args : "";
-		const bash = call.name === "bash" ? codemodeBashArgs(raw) : undefined;
-		const args = bash?.label ?? codemodeDisplayText(raw);
+		const args = call.name === "bash" ? codemodeBashSummary(raw) : codemodeDisplayText(raw);
 		const name = theme.fg("toolTitle", theme.bold(codemodeDisplayText(call.name)));
 		const summary = args ? ` ${theme.fg("muted", expanded ? args : summarizeText(args, 80))}` : "";
 		let line = `${theme.fg(color, icon)} ${name}${summary}`;
@@ -8347,11 +8346,6 @@ function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded:
 			line += theme.fg("dim", ` · ${duration}`);
 		}
 		component.addChild(makeText(undefined, branchIndent(line, false, theme)));
-		if (bash?.command) {
-			const source = bashCommandLines(cachedBashPresentation(bash.command), expanded, false);
-			const body = source.map((part) => BRANCH_INDENT + branchIndent(theme.fg("accent", part || " "), false, theme)).join("\n");
-			component.addChild(makeText(undefined, expanded ? body : body.replaceAll(WRAP_MARK, CLIP_MARK)));
-		}
 	}
 }
 
