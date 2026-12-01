@@ -7,7 +7,6 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Loader } from "@earendil-works/pi-tui";
 
 import { getUserSettingsPath } from "./settings-path";
-import { installTerminalTitle } from "./terminal-title";
 
 // ---------------------------------------------------------------------------
 // Patch built-in Loader with Claude/OpenBrawd-style glyphs.
@@ -28,12 +27,10 @@ interface SpinnerSettings {
 	adaptive: boolean;
 	verbColor: string;
 	statusColor: string;
-	terminalTitle: boolean;
 }
 
 // Short TTL so /cc-spinner changes are picked up within ~1s without
-// re-reading the file on every spinner tick (~170ms). Keyed by cwd so
-// terminal-title and Loader never thrash across directories.
+// re-reading the file on every spinner tick (~170ms).
 const _spinnerSettingsCache = new Map<string, { value: SpinnerSettings; expires: number }>();
 const SPINNER_SETTINGS_TTL_MS = 1_000;
 const SPINNER_SETTINGS_CACHE_LIMIT = 16;
@@ -56,7 +53,6 @@ function readSpinnerSettings(cwd = activeSettingsCwd || process.cwd()): SpinnerS
 		return cached.value;
 	}
 	let adaptive = true;
-	let terminalTitle = true;
 	// With adaptive colors on, the glyph uses pi's accent. Use borderAccent for the verb so it
 	// feels themed and lively without collapsing into the exact same Claude
 	// orange as the glyph on themes like openAntigravity-dark.
@@ -69,13 +65,12 @@ function readSpinnerSettings(cwd = activeSettingsCwd || process.cwd()): SpinnerS
 			const raw = JSON.parse(readFileSync(p, "utf8"));
 			if (raw && typeof raw === "object" && !Array.isArray(raw)) {
 				if (typeof raw.themeAdaptive === "boolean") adaptive = raw.themeAdaptive;
-				if (typeof raw.terminalTitle === "boolean") terminalTitle = raw.terminalTitle;
 				if (typeof raw.spinnerVerbColor === "string" && raw.spinnerVerbColor.length > 0) verbColor = raw.spinnerVerbColor;
 				if (typeof raw.spinnerStatusColor === "string" && raw.spinnerStatusColor.length > 0) statusColor = raw.spinnerStatusColor;
 			}
 		} catch { /* ignore */ }
 	}
-	const value: SpinnerSettings = { adaptive, verbColor, statusColor, terminalTitle };
+	const value: SpinnerSettings = { adaptive, verbColor, statusColor };
 	_spinnerSettingsCache.delete(cwd);
 	_spinnerSettingsCache.set(cwd, { value, expires: now + SPINNER_SETTINGS_TTL_MS });
 	while (_spinnerSettingsCache.size > SPINNER_SETTINGS_CACHE_LIMIT) {
@@ -848,7 +843,6 @@ const TURN_COMPLETION_MS = 2_500;
 
 
 export default function (pi: ExtensionAPI) {
-	installTerminalTitle(pi, describeToolActivity, (cwd) => readSpinnerSettings(cwd).terminalTitle);
 	let agentStartTime = 0;
 	let turnStartTime = 0;
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null;

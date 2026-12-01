@@ -39,8 +39,6 @@ Shell commands that only change files are drawn the same way. `sed -i`, `perl -p
 
 While a tool runs, the working line names it: `Running npm test…`, `Reading stats.py…`, `Searching for TODO…`, `Waiting for agent: Find edge cases…`. While the model thinks, it shows a playful verb instead. The token count covers everything the model writes for the request, including thinking and tool arguments, and counts up smoothly as text streams in.
 
-The terminal tab or window title also shows the latest execution step. It uses a declared `display.name` or `displaySummary` when available, otherwise the same tool activity descriptions as the working line. A named execution keeps its title while nested tools run. Once the full task settles, the title shows `✓` and a short, plain-text task summary. The extension makes one background model request with the latest user input and final reply. Extension-triggered runs without user input skip the completion summary. If the model request is unavailable or fails, the title uses the first non-empty line of the user input or final reply. The same title appears in a native notification on Ghostty, iTerm2, WezTerm, and Kitty, or in Pi on other terminals. Failed or aborted runs keep the latest step. The title stays until the next step and is restored from the current branch on resume or reload. Set `"terminalTitle": false` to leave the title to Fabric or other programs and disable this extension’s completion notifications. The project’s `terminalTitle` setting takes precedence over the agent setting. Run `/reload` after editing it.
-
 ![The working line during a run](https://raw.githubusercontent.com/FammasMaz/pi-cc-tools/master/docs/media/spinner.gif)
 
 ## Bash labels
@@ -115,7 +113,6 @@ Settings are read from `.pi/settings.json` in the project and from the agent set
   "groupToolCalls": true,
   "thinkingMode": "live",
   "terminalTheme": true,
-  "terminalTitle": true,
   "themeAdaptive": true,
   "readOutputMode": "preview",
   "searchOutputMode": "preview",
@@ -151,7 +148,6 @@ Codemode scripts use pi's built-in JavaScript syntax highlighting. Each streamed
 | `toolBackground` | `transparent` | `transparent` draws no rules, `outlines` draws a rule above and below each tool (`border` also works), `default` keeps pi's tool backgrounds |
 | `groupToolCalls` | `true` | Fold consecutive tool calls into one row |
 | `thinkingMode` | `live` | `live` collapses finished thinking to `Thought for Xs`, `full` keeps it expanded, `latest` hides it in all but the latest message |
-| `terminalTitle` | `true` | Show the latest execution step, the completed task summary, and the completion notification in interactive sessions. Run `/reload` after editing |
 | `previewLines` | `8` | Lines in a collapsed preview |
 | `codemodePreviewLines` | `5` | Visible source lines in a collapsed Codemode row. Set `0` to hide the source preview. Also controls script and output previews for Fabric’s fallback renderer. The setting accepts non-negative integers and defaults to `5` for invalid values. |
 | `expandedPreviewMaxLines` | `4000` | Line limit when a row is expanded |
