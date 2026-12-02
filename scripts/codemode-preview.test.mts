@@ -26,7 +26,7 @@ settings();
 const { ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
 const hljs = createRequire(import.meta.resolve("@earendil-works/pi-coding-agent"))("highlight.js/lib/index.js");
 const { Container, Text, visibleWidth } = await import("@earendil-works/pi-tui");
-const { getThemeByName, initTheme, setTheme, setThemeInstance } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
+const { getThemeByName, initTheme, setTheme, setThemeInstance, theme } = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
 initTheme("dark", false);
 const tools = new Map<string, any>();
 const previousPreviewTheme = process.env.CODE_PREVIEW_THEME;
@@ -77,6 +77,7 @@ for (const style of ["transparent", "default", "outlines"]) {
 				assert.ok(raw.every((line) => visibleWidth(line) <= width));
 				const lines = raw.map(plain).map((line) => line.trimEnd()).filter(Boolean);
 				assert.equal(lines[0], ` ${status}`);
+				assert.ok(raw.some((line) => line.includes(theme.fg("toolTitle", theme.bold(status)))));
 				assert.ok(lines.includes('   └ text("桜");'));
 				assert.ok(lines.every((line) => !/[╭╮╰╯┃│─]/.test(line)));
 			}
@@ -536,6 +537,7 @@ test("code and theme changes discard stale highlighting", () => {
 		setTheme("light", false);
 		component.invalidate();
 		const light = component.render(100).join("\n");
+		assert.ok(light.includes(theme.fg("toolTitle", theme.bold("✓ CODEMODE · COMPLETE"))));
 		assert.notEqual(light, dark);
 		const fresh = row('const newCodemode = "new";');
 		assert.equal(light, fresh.render(100).join("\n"));

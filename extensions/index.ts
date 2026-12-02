@@ -1906,28 +1906,6 @@ function formatTodoOverlayLines(lines: string[], width: number): string[] {
 	});
 }
 
-// Sakura Macaron's mirrored pink-to-sky gradient on the Codemode title.
-const SAKURA_TITLE_STOPS = [
-	{ r: 242, g: 167, b: 198 }, { r: 252, g: 201, b: 185 }, { r: 239, g: 195, b: 230 },
-	{ r: 199, g: 184, b: 245 }, { r: 159, g: 211, b: 242 },
-];
-const codemodeTitleCache = new Map<string, string>();
-
-function sakuraCodemodeTitle(text: string, theme: Theme): string {
-	if (process.env.NO_COLOR) return text;
-	const key = `${theme.getColorMode()}|${text}`;
-	const cached = codemodeTitleCache.get(key);
-	if (cached) return cached;
-	let result = "";
-	for (let i = 0; i < text.length; i++) {
-		const position = Math.min(i, text.length - 1 - i) * 2 / (text.length - 1) * (SAKURA_TITLE_STOPS.length - 1);
-		const stop = Math.min(Math.floor(position), SAKURA_TITLE_STOPS.length - 2);
-		const color = mixThemeRgb(SAKURA_TITLE_STOPS[stop], SAKURA_TITLE_STOPS[stop + 1], position - stop);
-		result += text[i] === " " ? " " : rgbFgAnsi(theme, color) + text[i];
-	}
-	return touchCache(codemodeTitleCache, key, result + "\x1b[39m");
-}
-
 function patchGlobalToolBorders(): void {
 	const proto = Container.prototype as any;
 	if (proto[PATCH_FLAG]) return;
@@ -8301,9 +8279,8 @@ function renderCodeCall(source: string, theme: Theme, ctx: any, language: string
 	if (label) {
 		component.addChild(makeText(undefined, toolHeader(label, summary, theme, toolStatusDot(ctx, theme), trailing)));
 	} else {
-		applyThemePaletteIfNeeded(theme);
 		const status = ctx.isPartial ? "◆ CODEMODE · RUNNING" : ctx.isError ? "× CODEMODE · FAILED" : "✓ CODEMODE · COMPLETE";
-		component.addChild(makeText(undefined, sakuraCodemodeTitle(status, theme) + trailing));
+		component.addChild(makeText(undefined, toolHeader(status, "", theme, "", trailing)));
 	}
 	const code = source.replace(/\r/g, "").trimEnd();
 	if (code && (ctx.expanded || codemodePreviewLimit() > 0)) {
