@@ -281,17 +281,30 @@ test("a running command's source keeps its color; only status lines are dim", as
 	}
 });
 
-test("the ctrl+o hint is in parentheses, and never nested inside another pair", () => {
-	const [result] = visible(finishedRow("grep", { pattern: "foo" }, "a.ts:1: foo\nb.ts:2: foo").render(100)).slice(1);
-	assert.match(result, /^ {3}└ 2 matches \(ctrl\+o to toggle\)$/, result);
+test("folded rows show quiet ▸ at rest and reveal parenthesized ctrl+o hints on hover without nesting", () => {
+	const grepRow = finishedRow("grep", { pattern: "foo" }, "a.ts:1: foo\nb.ts:2: foo");
+	const [result] = visible(grepRow.render(100)).slice(1);
+	assert.match(result, /^ {3}└ 2 matches ▸$/, result);
+	if (typeof grepRow.handleMouse === "function") {
+		grepRow.handleMouse({ type: "move", button: "none", x: 5, y: 1, width: 100, height: 3 });
+		const hoveredGrep = visible(grepRow.render(100)).slice(1)[0];
+		assert.match(hoveredGrep, /^ {3}└ 2 matches \(ctrl\+o to toggle\)$/, hoveredGrep);
+	}
 
 	const chat = new Container();
 	chat.addChild(finishedRow("read", { path: "a.ts" }, "1"));
 	chat.addChild(finishedRow("bash", { command: "ls" }, "a"));
 	const [group] = chat.children as any[];
 	const [header] = visible(group.render(100));
-	assert.match(header, /^ ● Read 1 file, ran 1 shell command \(ctrl\+o to toggle\)$/, header);
+	assert.match(header, /^ ● Read 1 file, ran 1 shell command ▸$/, header);
+	const rawCollapsed = group.render(100);
+	const headerY = rawCollapsed.findIndex((l: string) => plain(l).includes("Read 1 file"));
+	group.handleMouse({ type: "move", button: "none", x: 5, y: headerY, width: 100, height: rawCollapsed.length });
+	assert.match(visible(group.render(100))[0], /^ ● Read 1 file, ran 1 shell command \(ctrl\+o to toggle\)$/);
 	group.setExpanded(true);
+	const rawExpanded = group.render(100);
+	const expandedHeaderY = rawExpanded.findIndex((l: string) => plain(l).includes("Read 1 file"));
+	group.handleMouse({ type: "move", button: "none", x: 5, y: expandedHeaderY, width: 100, height: rawExpanded.length });
 	assert.match(visible(group.render(100))[0], /\(ctrl\+o to collapse • ctrl\+shift\+o more detail\)$/);
 
 	// Text already in parentheses gets the hint inline: "... (N more lines • ctrl+o …)".
@@ -367,7 +380,7 @@ for (const adaptive of [false, true]) {
 								assert.ok(contrastRatio(dotRgb, surface) <= contrastRatio(rawSuccess, surface) + 0.05);
 							}
 						} else {
-							const target = themeName === "light" ? 2.8 : 2.65;
+							const target = themeName === "light" ? 3.4 : 3.2;
 							assert.ok(Math.abs(contrastRatio(dotRgb, surface) - target) < 0.15, `idle dot uses meta contrast: ${contrastRatio(dotRgb, surface)}`);
 						}
 					}

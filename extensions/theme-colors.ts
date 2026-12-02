@@ -84,6 +84,50 @@ export function softenSemanticRgb(accent: Rgb, background: Rgb, mixRatio: number
 	return mixRgb(background, accent, hi);
 }
 
+/**
+ * Shift `color` toward `toward` until `contrastRatio(background, result) >= minContrast`.
+ * Keeps fixed-hue accents (such as file-type icons) legible on light and low-contrast surfaces.
+ */
+export function ensureContrastRgb(color: Rgb, background: Rgb, toward: Rgb, minContrast: number): Rgb {
+	if (contrastRatio(background, color) >= minContrast) return color;
+	if (contrastRatio(background, toward) < minContrast) return toward;
+	let lo = 0;
+	let hi = 1;
+	for (let i = 0; i < 16; i++) {
+		const mid = (lo + hi) / 2;
+		if (contrastRatio(background, mixRgb(color, toward, mid)) < minContrast) lo = mid;
+		else hi = mid;
+	}
+	return mixRgb(color, toward, hi);
+}
+
+/**
+ * Mix `accent` into `surface` by up to `desiredAmount`, capping the tint if a stronger
+ * wash would drop contrast against `foreground` below `minContrast`.
+ */
+export function capBgTintForContrast(
+	surface: Rgb,
+	accent: Rgb,
+	desiredAmount: number,
+	foreground: Rgb,
+	minContrast = 4.5,
+): Rgb {
+	const clamped = Math.max(0, Math.min(1, desiredAmount));
+	const candidate = mixRgb(surface, accent, clamped);
+	if (contrastRatio(candidate, foreground) >= minContrast) return candidate;
+	if (contrastRatio(surface, foreground) < minContrast) {
+		return mixRgb(surface, accent, Math.min(clamped, 0.12));
+	}
+	let lo = 0;
+	let hi = clamped;
+	for (let i = 0; i < 16; i++) {
+		const mid = (lo + hi) / 2;
+		if (contrastRatio(mixRgb(surface, accent, mid), foreground) >= minContrast) lo = mid;
+		else hi = mid;
+	}
+	return mixRgb(surface, accent, lo);
+}
+
 /** Pi Color value ({ kind: "rgb" | "oklch" | "indexed", ... }) to RGB. */
 function colorValueToRgb(color: any): Rgb | null {
 	if (!color || typeof color !== "object") return null;

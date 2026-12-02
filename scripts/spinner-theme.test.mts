@@ -64,10 +64,10 @@ test("the spinner verb follows a theme switch on the same theme proxy", async ()
 	await fire("turn_start");
 	const dark = verbColor();
 	assert.ok(dark, "a colored working message was set");
-	assert.equal(dark, themeModule.theme.getFgAnsi("borderAccent"));
+	assert.equal(dark, themeModule.theme.getFgAnsi("accent"));
 
 	themeModule.setTheme("light", false);
-	const light = themeModule.theme.getFgAnsi("borderAccent");
+	const light = themeModule.theme.getFgAnsi("accent");
 	assert.notEqual(light, dark, "the two built-in themes use different accents");
 	await fire("turn_start");
 	assert.equal(verbColor(), light);
@@ -94,7 +94,7 @@ test("the spinner glyph and verb use dark/light Claude orange with adaptive colo
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ themeAdaptive: true }));
 	(globalThis as any)[bustKey]++;
 	await fire("turn_start");
-	assert.equal(verbColor(), themeModule.theme.getFgAnsi("borderAccent"));
+	assert.equal(verbColor(), themeModule.theme.getFgAnsi("accent"));
 	assert.ok(spinnerFrame().includes(`${themeModule.theme.getFgAnsi("accent")}·`));
 });
 
@@ -117,7 +117,7 @@ test("spinner glyph and verb both follow the active session ctx.cwd settings con
 		const sessionCtx = { ...ctx, cwd: sessionCwd };
 		for (const handler of handlers.get("session_start") ?? []) await handler({ reason: "resume" }, sessionCtx);
 		for (const handler of handlers.get("turn_start") ?? []) await handler({}, sessionCtx);
-		assert.equal(verbColor(), themeModule.theme.getFgAnsi("borderAccent"));
+		assert.equal(verbColor(), themeModule.theme.getFgAnsi("accent"));
 		assert.ok(spinnerFrame().includes(`${themeModule.theme.getFgAnsi("accent")}·`), "glyph follows ctx.cwd adaptive=true");
 
 		// Flip: launch dir adaptive=true, session project adaptive=false.

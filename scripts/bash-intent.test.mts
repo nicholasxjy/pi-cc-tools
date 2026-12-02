@@ -76,6 +76,8 @@ test("a labelled bash row shows the command below its label before and after com
 	const headerLine = row.render(100).find((line: string) => plain(line).includes("Check the test suite")) ?? "";
 	assert.ok(headerLine.includes(`${themes.theme.getFgAnsi("text")}Check the test suite`), "the label is plain text, not the command color");
 	assert.ok(!headerLine.includes(`${themes.theme.getFgAnsi("accent")}Check the test suite`));
+	const cmdLine = row.render(100).find((line: string) => plain(line).includes("├ npm test")) ?? "";
+	assert.ok(!cmdLine.includes(`${themes.theme.getFgAnsi("accent")}npm test`), "labelled bash sub-command uses quiet secondary color instead of accent");
 	row.setExpanded(true);
 	const expanded = row.render(100).map(plain).join("\n");
 	assert.match(expanded, /● Bash Check the test suite/);
