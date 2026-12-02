@@ -95,17 +95,42 @@ export function describeBashSource(presentation: BashCommandPresentation): strin
 	return presentation.sourceLineCount === 1 ? "command" : `script · ${presentation.sourceLineCount} lines`;
 }
 
-export function formatBashDuration(ms: number): string {
+export interface DurationFormatOptions {
+	subsecond?: "ms" | "lt1s" | "sec";
+	padSeconds?: boolean;
+	omitZeroSecondsInHours?: boolean;
+}
+
+export function formatCompactDuration(ms: number, options: DurationFormatOptions = {}): string {
 	const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0);
-	if (safeMs < 1_000) return "<1s";
+	const subsecond = options.subsecond ?? "sec";
+	const padSeconds = options.padSeconds !== false;
+	if (safeMs < 1_000) {
+		if (subsecond === "ms") return `${Math.round(safeMs)}ms`;
+		if (subsecond === "lt1s") return "<1s";
+		return "0s";
+	}
+	if (safeMs < 10_000 && subsecond === "ms") {
+		return `${(safeMs / 1000).toFixed(1)}s`;
+	}
 	const totalSeconds = Math.floor(safeMs / 1_000);
 	if (totalSeconds < 60) return `${totalSeconds}s`;
-	const totalMinutes = Math.floor(totalSeconds / 60);
+	const days = Math.floor(totalSeconds / 86_400);
+	const hours = Math.floor((totalSeconds % 86_400) / 3_600);
+	const minutes = Math.floor((totalSeconds % 3_600) / 60);
 	const seconds = totalSeconds % 60;
-	if (totalMinutes < 60) return `${totalMinutes}m ${String(seconds).padStart(2, "0")}s`;
-	const hours = Math.floor(totalMinutes / 60);
-	const minutes = totalMinutes % 60;
-	return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+	const secStr = padSeconds ? String(seconds).padStart(2, "0") : String(seconds);
+	const minStr = hours > 0 && padSeconds ? String(minutes).padStart(2, "0") : String(minutes);
+	if (days > 0) return `${days}d ${hours}h ${minStr}m`;
+	if (hours > 0) {
+		if (options.omitZeroSecondsInHours) return `${hours}h ${minStr}m`;
+		return `${hours}h ${minStr}m ${secStr}s`;
+	}
+	return `${minutes}m ${secStr}s`;
+}
+
+export function formatBashDuration(ms: number): string {
+	return formatCompactDuration(ms, { subsecond: "lt1s", padSeconds: true, omitZeroSecondsInHours: true });
 }
 
 export function getLastBashOutputLine(output: string): string | undefined {

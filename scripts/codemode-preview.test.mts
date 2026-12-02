@@ -67,19 +67,23 @@ function row(code = script, finished: any = result(), complete = true) {
 	return component;
 }
 for (const style of ["transparent", "default", "outlines"]) {
-	test(`Codemode left-aligns its borderless status heading with ${style} tool backgrounds`, () => {
+	test(`Codemode aligns its standard tool heading with ${style} tool backgrounds`, () => {
 		settings(undefined, { toolBackground: style });
 		const component = toolRow("codemode", { code: 'text("桜");' });
-		for (const status of ["◆ CODEMODE · RUNNING", "✓ CODEMODE · COMPLETE", "× CODEMODE · FAILED"]) {
-			if (status !== "◆ CODEMODE · RUNNING") component.updateResult(result("桜", status === "× CODEMODE · FAILED"));
+		for (const status of ["running", "completed", "failed"]) {
+			if (status !== "running") component.updateResult(result("桜", status === "failed"));
 			for (const width of [29, 80]) {
 				const raw = component.render(width) as string[];
 				assert.ok(raw.every((line) => visibleWidth(line) <= width));
 				const lines = raw.map(plain).map((line) => line.trimEnd()).filter(Boolean);
-				assert.equal(lines[0], ` ${status}`);
-				assert.ok(raw.some((line) => line.includes(theme.fg("toolTitle", theme.bold(status)))));
-				assert.ok(lines.includes('   └ text("桜");'));
-				assert.ok(lines.every((line) => !/[╭╮╰╯┃│─]/.test(line)));
+				const nonRuleLines = style === "outlines" ? lines.filter((l) => !/^─+$/.test(l)) : lines;
+				assert.equal(nonRuleLines[0], ` ● Codemode ${status}`);
+				assert.ok(raw.some((line) => line.includes(theme.fg("toolTitle", theme.bold("Codemode")))));
+				assert.ok(nonRuleLines.includes('   └ text("桜");'));
+				assert.ok(nonRuleLines.every((line) => !/[╭╮╰╯┃│─]/.test(line)));
+				if (style === "outlines") {
+					assert.ok(lines.some((line) => /^─+$/.test(line)), "outlines draws horizontal rules around Codemode");
+				}
 			}
 		}
 	});
@@ -111,7 +115,7 @@ test("zero hides both previews while expansion still reveals their content", () 
 	const component = row();
 	const lines = visible(component);
 	assert.equal(codeLines(lines).length + outputLines(lines).length, 0);
-	assert.ok(lines.some((line) => /Completed.*ctrl\+o/.test(line)));
+	assert.ok(lines.some((line) => /Completed.*▸/.test(line)));
 	component.setExpanded(true);
 	assert.equal(codeLines(visible(component)).length, 12);
 	assert.equal(outputLines(visible(component)).length, 12);
@@ -128,7 +132,7 @@ test("short content has no unnecessary truncation hint", () => {
 	settings();
 	const lines = visible(row('text("ok");', result("ok")));
 	assert.ok(lines.some((line) => line.includes('text("ok");')));
-	assert.ok(lines.some((line) => /Output · Completed.*ctrl\+o/.test(line)));
+	assert.ok(lines.some((line) => /Output · Completed.*▸/.test(line)));
 	assert.ok(!lines.includes("ok"));
 	assert.ok(!lines.some((line) => /more lines/.test(line)));
 });
@@ -417,7 +421,7 @@ test("zero source lines keep all nested calls visible and history errors are sta
 test("failed and empty results retain their status; ordinary text is not stripped", () => {
 	settings();
 	const failed = row("", result("Script error: broken", true));
-	assert.ok(visible(failed).some((line) => /Output · Failed · 0.1s.*ctrl\+o/.test(line)));
+	assert.ok(visible(failed).some((line) => /Output · Failed · 0.1s.*▸/.test(line)));
 	assert.ok(!visible(failed).includes("Script error: broken"));
 	failed.setExpanded(true);
 	assert.ok(visible(failed).includes("Script error: broken"));
@@ -537,7 +541,7 @@ test("code and theme changes discard stale highlighting", () => {
 		setTheme("light", false);
 		component.invalidate();
 		const light = component.render(100).join("\n");
-		assert.ok(light.includes(theme.fg("toolTitle", theme.bold("✓ CODEMODE · COMPLETE"))));
+		assert.ok(light.includes(theme.fg("toolTitle", theme.bold("Codemode"))));
 		assert.notEqual(light, dark);
 		const fresh = row('const newCodemode = "new";');
 		assert.equal(light, fresh.render(100).join("\n"));

@@ -104,7 +104,7 @@ for (const themeName of ["dark", "light"] as const) {
 		const [group] = chat.children as any[];
 		const collapsedLine = group.render(100).find((l: string) => plain(l).includes("Read 1 file"))!;
 		const secondaryRgb = parseFirstRgbBefore(collapsedLine, "Read 1 file")!;
-		const metaRgb = parseFirstRgbBefore(collapsedLine, "ctrl+o")!;
+		const metaRgb = parseFirstRgbBefore(collapsedLine, "▸")!;
 
 		group.setExpanded(true);
 		const expandedLines = group.render(100);

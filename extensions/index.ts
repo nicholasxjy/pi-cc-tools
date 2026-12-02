@@ -87,6 +87,7 @@ import {
 	buildBashPreview,
 	describeBashSource,
 	formatBashDuration,
+	formatCompactDuration,
 	type BashCommandPresentation,
 } from "./bash-command";
 import {
@@ -105,7 +106,10 @@ import { detectBashFileEdit, type BashFileEdit } from "./bash-file-edit";
 import { getUserSettingsPath } from "./settings-path";
 import {
 	blendForContrast,
+	capBgTintForContrast,
+	contrastRatio,
 	emphasizeRgb,
+	ensureContrastRgb,
 	mixRgb as mixThemeRgb,
 	rgbBgAnsi,
 	rgbFgAnsi,
@@ -640,14 +644,21 @@ function codeRailHeader(width: number, language: string): string | undefined {
 	return `${COPY_DROP_LINE}${BORDER_COLOR}│${TRANSPARENT_RESET} ${labelStyled}`;
 }
 
-function codeRailBodyLine(line: string, width: number): string {
+function codeRailBodyLine(line: string, width: number): string[] {
 	const indent = line.startsWith(PI_CODE_BLOCK_INDENT) ? PI_CODE_BLOCK_INDENT : "";
 	const code = line.slice(indent.length);
 	// Left hairline rail + Pi's code indent stay out of fullscreen copies; right side stays open.
 	const railPrefix = copySkip(`${BORDER_COLOR}│${TRANSPARENT_RESET} ${indent}`);
 	const maxCodeWidth = Math.max(1, width - 2 - indent.length);
-	const clampedCode = visibleWidth(code) > maxCodeWidth ? truncateToWidth(code, maxCodeWidth, "", false) : code;
-	return `${railPrefix}${clampedCode}`;
+	if (visibleWidth(code) <= maxCodeWidth) {
+		return [`${railPrefix}${code}`];
+	}
+	const wrapped = wrapTextWithAnsi(code, maxCodeWidth);
+	const parts = wrapped.length > 0 ? wrapped : [code];
+	return parts.map((part) => {
+		const clamped = visibleWidth(part) > maxCodeWidth ? truncateToWidth(part, maxCodeWidth, "", false) : part;
+		return `${railPrefix}${clamped}`;
+	});
 }
 
 function boxRenderedCodeBlock(bodyLines: string[], language: string, width: number): string[] {
@@ -656,7 +667,7 @@ function boxRenderedCodeBlock(bodyLines: string[], language: string, width: numb
 	const header = codeRailHeader(safeWidth, language);
 	if (header) framed.push(header);
 	for (const line of bodyLines) {
-		framed.push(codeRailBodyLine(line, safeWidth));
+		framed.push(...codeRailBodyLine(line, safeWidth));
 	}
 	return framed.map((line) => padRenderedLineToWidth(line, safeWidth));
 }
@@ -986,8 +997,20 @@ function groupSentence(tools: any[], running: boolean): string {
 }
 
 function formatElapsedSeconds(ms: number): string {
-	const secs = Math.max(0, Math.round(ms / 1000));
-	return secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`;
+	return formatCompactDuration(ms, { subsecond: "sec", padSeconds: true });
+}
+
+function summarizeToolErrorSnippet(tool: any): string {
+	const raw = getTextContent(tool?.result).trim();
+	if (!raw) return "failed";
+	const exit = raw.match(/\s*Command exited with code (\d+)\s*$/);
+	if (getToolName(tool) === "bash" && exit) {
+		const beforeExit = raw.slice(0, exit.index).trim();
+		const firstLine = beforeExit.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+		return firstLine ? `Exit ${exit[1]}: ${summarizeText(firstLine, 48)}` : `Exit ${exit[1]}`;
+	}
+	const firstLine = raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "failed";
+	return summarizeText(firstLine, 56);
 }
 
 function getRepeatedToolSubject(tools: any[], groupedName: string | undefined): string {
@@ -1415,16 +1438,21 @@ class ToolGroupComponent extends Container {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		const target = mouseLayoutTarget(this.mouseLayout, event);
-		// The whole group is one click target: any of its lines toggles all of its calls, so a
-		// group is never left half open (which made the next click on it re-expand instead of
-		// collapse). Hover lights up the group's sentence wherever the pointer is on it.
 		if (event.type === "move") {
-			const header = this.mouseLayout?.children.find((entry) => !entry.component);
-			const row = target ? (header?.top ?? target.top) : -1;
+			const row = target ? target.top : -1;
 			claimClickHover(this, () => { if (setGroupHover(this, -1)) requestComponentRender(this); });
 			return setGroupHover(this, row) ? { handled: true, render: true } : undefined;
 		}
 		if (isPrimaryClick(event) && target) {
+			// Clicking a child tool inside an expanded group toggles only that child row.
+			if (this.expanded && target.component && typeof target.component.setExpanded === "function") {
+				const ok = toggleExpandedComponent(target.component, event);
+				if (ok) {
+					this.clearRenderCache();
+					requestComponentRender(target.component);
+					return { handled: true };
+				}
+			}
 			return toggleGroupedTools(this, this.tools, event);
 		}
 		return undefined;
@@ -1457,7 +1485,7 @@ class ToolGroupComponent extends Container {
 				&& this.cachedElapsed === formatElapsedSeconds(Date.now() - this.runStartedAt)
 			))
 		) {
-			return applyGroupHover(this.cachedLines, this.mouseLayout, (this as any)[GROUP_HOVER_KEY]);
+			return applyGroupHover(this.cachedLines, this.mouseLayout, (this as any)[GROUP_HOVER_KEY], this.expanded);
 		}
 
 		const status = countToolStatuses(this.tools);
@@ -1475,6 +1503,7 @@ class ToolGroupComponent extends Container {
 		// Group header breathes only when every pending member is Agent-family;
 		// mixed groups keep the ordinary on/off light.
 		const pendingTools = this.tools.filter((tool) => getToolStatusForGroup(tool) === "pending");
+		const failedTools = this.tools.filter((tool) => getToolStatusForGroup(tool) === "error");
 		const headerBreathe = pendingTools.length > 0 && pendingTools.every((tool) => isAgentFamilyToolName(getToolName(tool)));
 		const light = groupStatusLight(overall, { agentBreathe: headerBreathe });
 		const running = status.pending > 0;
@@ -1487,10 +1516,13 @@ class ToolGroupComponent extends Container {
 		if (collapseToSingleRow) {
 			const entry = { tools: this.tools, name: groupedName, subject };
 			const entryLine = getCollapsedToolEntryLine(entry, Math.max(1, safeWidth - 3));
-			const row = [clampLineWidth(
-				` ${light} ${entryLine}${toolOutputDetailHint(undefined as any, false, true)}`,
-				safeWidth,
-			)];
+			const row = [
+				" ".repeat(safeWidth),
+				clampLineWidth(
+					` ${light} ${entryLine}${toolOutputDetailHint(undefined as any, false, true)}`,
+					safeWidth,
+				),
+			];
 			recordLines(row, undefined);
 			lines.push(...row);
 		} else {
@@ -1507,14 +1539,36 @@ class ToolGroupComponent extends Container {
 			const failed = status.error > 0 ? ` ${TOOL_STATUS_ERROR}· ${status.error} failed${TRANSPARENT_RESET}` : "";
 			const summary = ` ${light} ${styledSentence}${running ? "…" : ""}${elapsed}${failed}${toolOutputDetailHint(undefined as any, this.expanded, true)}`;
 			const header = [" ".repeat(safeWidth), clampLineWidth(summary, safeWidth)];
-			if (running && !this.expanded) {
-				const active = pendingTools[pendingTools.length - 1];
-				if (active) {
-					// The call in progress, without the live "(N lines)" count.
-					const activeLine = stripAnsi(getCompactToolLine(active, Math.max(1, safeWidth - 3), undefined, false))
-						.trim()
-						.replace(/\s+\(\d+ lines?\)$/, "");
-					header.push(clampLineWidth(` ${BRANCH_INDENT}${currentToolBranchAnsi()}└${TRANSPARENT_RESET} ${META_FG}${activeLine}${TRANSPARENT_RESET}`, safeWidth));
+			if (!this.expanded) {
+				const subRows: string[] = [];
+				if (running) {
+					const active = pendingTools[pendingTools.length - 1];
+					if (active) {
+						// The call in progress, without the live "(N lines)" count.
+						const activeLine = stripAnsi(getCompactToolLine(active, Math.max(1, safeWidth - 8), undefined, false))
+							.trim()
+							.replace(/\s+\(\d+ lines?\)$/, "");
+						const more = pendingTools.length > 1 ? ` ${META_FG}(+${pendingTools.length - 1} more)${TRANSPARENT_RESET}` : "";
+						subRows.push(`${META_FG}${activeLine}${TRANSPARENT_RESET}${more}`);
+					}
+				}
+				if (failedTools.length > 0) {
+					const maxFailed = 2;
+					for (const failedTool of failedTools.slice(0, maxFailed)) {
+						const nameLabel = toolDisplayName(getToolName(failedTool));
+						const argSummary = getToolArgSummary(failedTool);
+						const snippet = summarizeToolErrorSnippet(failedTool);
+						const errDot = paintStatusDot(TOOL_STATUS_ERROR);
+						const head = argSummary ? `${nameLabel} ${argSummary}` : nameLabel;
+						subRows.push(`${errDot} ${head} ${TOOL_STATUS_ERROR}· ${snippet}${TRANSPARENT_RESET}`);
+					}
+					if (failedTools.length > maxFailed) {
+						subRows.push(`${META_FG}… +${failedTools.length - maxFailed} more failed${TRANSPARENT_RESET}`);
+					}
+				}
+				for (let subIdx = 0; subIdx < subRows.length; subIdx++) {
+					const glyph = subIdx === subRows.length - 1 ? "└" : "├";
+					header.push(clampLineWidth(` ${BRANCH_INDENT}${currentToolBranchAnsi()}${glyph}${TRANSPARENT_RESET} ${subRows[subIdx]}`, safeWidth));
 				}
 			}
 			recordLines(header, undefined);
@@ -1549,18 +1603,29 @@ class ToolGroupComponent extends Container {
 		this.cachedElapsed = this.runStartedAt === undefined ? undefined : formatElapsedSeconds(Date.now() - this.runStartedAt);
 		this.cachedAgentLive = currentAgentWorkStartMs !== undefined;
 		this.cachedLines = lines;
-		return applyGroupHover(lines, this.mouseLayout, (this as any)[GROUP_HOVER_KEY]);
+		return applyGroupHover(lines, this.mouseLayout, (this as any)[GROUP_HOVER_KEY], this.expanded);
 	}
 }
 
-function applyGroupHover(lines: string[], layout: { children: MouseLayoutEntry[] } | undefined, hoverStart: unknown): string[] {
+function applyGroupHover(
+	lines: string[],
+	layout: { width?: number; children: MouseLayoutEntry[] } | undefined,
+	hoverStart: unknown,
+	groupExpanded = false,
+): string[] {
 	if (typeof hoverStart !== "number" || hoverStart < 0 || !layout) return lines;
 	const entry = layout.children.find((candidate) => candidate.top === hoverStart);
 	if (!entry) return lines;
 	const rendered = lines.slice();
-	// A group's header is a blank line, its sentence, and (while running) the call in progress.
-	const line = entry.top + (entry.component ? 0 : Math.min(1, Math.max(0, entry.height - 1)));
-	if (line < rendered.length) rendered[line] = brightenRenderedLine(rendered[line]);
+	// A group's header has a leading blank spacer row before its sentence line.
+	const lineIndex = entry.top + (entry.component ? 0 : Math.min(1, Math.max(0, entry.height - 1)));
+	if (lineIndex < rendered.length) {
+		const maxW = typeof layout.width === "number" && layout.width > 0 ? layout.width : undefined;
+		const expandedFlag = entry.component ? entry.component.expanded === true : groupExpanded;
+		let line = revealQuietDetailHintInLine(rendered[lineIndex], expandedFlag, true);
+		line = brightenRenderedLine(line);
+		rendered[lineIndex] = maxW ? clampLineWidth(line, maxW) : line;
+	}
 	return rendered;
 }
 
@@ -1907,74 +1972,76 @@ function formatTodoOverlayLines(lines: string[], width: number): string[] {
 }
 
 function patchGlobalToolBorders(): void {
-	const proto = Container.prototype as any;
-	if (proto[PATCH_FLAG]) return;
+	const protos = new Set<any>([Container.prototype, Object.getPrototypeOf(ToolExecutionComponent.prototype)]);
+	for (const proto of protos) {
+		if (!proto || proto[PATCH_FLAG] || typeof proto.render !== "function") continue;
 
-	const originalRender = proto.render;
-	proto.render = function patchedContainerRender(width: number): string[] {
-		if (pendingThinkingMerges.delete(this)) {
-			maybeMergeConsecutiveThinkingMessages(this);
-			pendingThinkingMerges.delete(this);
-		}
-		if (isToolExecutionLike(this)) {
-			const cached = (this as any)[TOOL_RENDER_CACHE];
-			const branchKey = toolBranchRenderCacheKey();
-			if (
-				cached?.width === width
-				&& cached?.mode === toolBackgroundMode
-				&& cached?.branchKey === branchKey
-				&& cached?.branchEpoch === _toolBranchVisualEpoch
-			) {
-				// A cache hit skips Container.render, which is also where fullscreen
-				// mouse targets are recorded. Restore the layout from that render.
-				if (cached.mouseLayout) (this as { mouseLayout?: unknown }).mouseLayout = cached.mouseLayout;
-				return cached.lines;
+		const originalRender = proto.render;
+		proto.render = function patchedContainerRender(width: number): string[] {
+			if (pendingThinkingMerges.delete(this)) {
+				maybeMergeConsecutiveThinkingMessages(this);
+				pendingThinkingMerges.delete(this);
 			}
-		}
+			if (isToolExecutionLike(this)) {
+				const cached = (this as any)[TOOL_RENDER_CACHE];
+				const branchKey = toolBranchRenderCacheKey();
+				if (
+					cached?.width === width
+					&& cached?.mode === toolBackgroundMode
+					&& cached?.branchKey === branchKey
+					&& cached?.branchEpoch === _toolBranchVisualEpoch
+				) {
+					// A cache hit skips Container.render, which is also where fullscreen
+					// mouse targets are recorded. Restore the layout from that render.
+					if (cached.mouseLayout) (this as { mouseLayout?: unknown }).mouseLayout = cached.mouseLayout;
+					return cached.lines;
+				}
+			}
 
-		const rendered = originalRender.call(this, width);
-		const mouseLayout = (this as { mouseLayout?: unknown }).mouseLayout;
-		if (!Array.isArray(rendered) || rendered.length === 0) return rendered;
-		if (!isToolExecutionLike(this)) return formatTodoOverlayLines(rendered, width);
-		const branchCache = { branchKey: toolBranchRenderCacheKey(), branchEpoch: _toolBranchVisualEpoch };
-		if (toolBackgroundMode === "default") {
-			(this as any)[TOOL_RENDER_CACHE] = { width, mode: toolBackgroundMode, lines: rendered, mouseLayout, ...branchCache };
-			return rendered;
-		}
+			const rendered = originalRender.call(this, width);
+			const mouseLayout = (this as { mouseLayout?: unknown }).mouseLayout;
+			if (!Array.isArray(rendered) || rendered.length === 0) return rendered;
+			if (!isToolExecutionLike(this)) return formatTodoOverlayLines(rendered, width);
+			const branchCache = { branchKey: toolBranchRenderCacheKey(), branchEpoch: _toolBranchVisualEpoch };
+			if (toolBackgroundMode === "default") {
+				(this as any)[TOOL_RENDER_CACHE] = { width, mode: toolBackgroundMode, lines: rendered, mouseLayout, ...branchCache };
+				return rendered;
+			}
 
-		let start = 0;
-		while (start < rendered.length && isBlankLine(rendered[start])) start++;
-		let end = rendered.length - 1;
-		while (end >= start && isBlankLine(rendered[end])) end--;
-		if (start > end) return rendered;
+			let start = 0;
+			while (start < rendered.length && isBlankLine(rendered[start])) start++;
+			let end = rendered.length - 1;
+			while (end >= start && isBlankLine(rendered[end])) end--;
+			if (start > end) return rendered;
 
-		const { textLines, imageLines } = splitRenderedImageBlock(rendered.slice(start, end + 1));
-		if (imageLines.length > 0) {
-			(this as any)[TOOL_RENDER_CACHE] = { width, mode: toolBackgroundMode, lines: rendered, mouseLayout, ...branchCache };
-			return rendered;
-		}
-		// Agent-family tools stay column-aligned with every other tool row — no extra
-		// leading indent (the old nested pad made Agent look offset from Read/Bash).
-		const core = textLines.map((line) => {
-			const normalized = this.toolName === "codemode" ? line : normalizeLeadingCheckGlyph(line);
-			return clampLineWidth(stripOuterBackgroundAnsi(normalized), width);
-		});
-		const spacerLine = " ".repeat(width);
-		let result: string[];
+			const { textLines, imageLines } = splitRenderedImageBlock(rendered.slice(start, end + 1));
+			if (imageLines.length > 0) {
+				(this as any)[TOOL_RENDER_CACHE] = { width, mode: toolBackgroundMode, lines: rendered, mouseLayout, ...branchCache };
+				return rendered;
+			}
+			// Agent-family tools stay column-aligned with every other tool row — no extra
+			// leading indent (the old nested pad made Agent look offset from Read/Bash).
+			const core = textLines.map((line) => {
+				const normalized = this.toolName === "codemode" ? line : normalizeLeadingCheckGlyph(line);
+				return clampLineWidth(stripOuterBackgroundAnsi(normalized), width);
+			});
+			const spacerLine = " ".repeat(width);
+			let result: string[];
 
-		if (toolBackgroundMode === "outlines" && this.toolName !== "codemode") {
-			const ruleWidth = Math.max(1, width);
-			const framed = core.length > 0 ? [borderLine(ruleWidth), ...core, borderLine(ruleWidth)] : [];
-			result = [spacerLine, ...framed, ...imageLines];
-		} else {
-			result = [spacerLine, ...core, ...imageLines];
-		}
+			if (toolBackgroundMode === "outlines") {
+				const ruleWidth = Math.max(1, width);
+				const framed = core.length > 0 ? [borderLine(ruleWidth), ...core, borderLine(ruleWidth)] : [];
+				result = [spacerLine, ...framed, ...imageLines];
+			} else {
+				result = [spacerLine, ...core, ...imageLines];
+			}
 
-		(this as any)[TOOL_RENDER_CACHE] = { width, mode: toolBackgroundMode, lines: result, mouseLayout, ...branchCache };
-		return result;
-	};
+			(this as any)[TOOL_RENDER_CACHE] = { width, mode: toolBackgroundMode, lines: result, mouseLayout, ...branchCache };
+			return result;
+		};
 
-	proto[PATCH_FLAG] = true;
+		proto[PATCH_FLAG] = true;
+	}
 }
 
 function summarizeText(text: string, max = 60): string {
@@ -2018,15 +2085,36 @@ function detailHintParts(expanded: boolean, hasMore: boolean): string[] {
 	return parts;
 }
 
-/** " (ctrl+o to toggle)", or " (ctrl+o to collapse • ctrl+shift+o more detail)" when expanded. */
-function toolOutputDetailHint(_theme: Theme, expanded: boolean, hasMore = false): string {
+/** Quiet `▸`/`▾` at rest; expands to `(ctrl+o to toggle)` or `(ctrl+o to collapse • ctrl+shift+o more detail)` on hover. */
+function toolOutputDetailHint(_theme: Theme, expanded: boolean, hasMore = false, hovered = false): string {
 	const meta = META_FG;
+	if (!hovered) {
+		return ` ${meta}${expanded ? "▾" : "▸"}\x1b[39m`;
+	}
 	const parts = detailHintParts(expanded, hasMore).map((part) => {
 		const plainPart = stripAnsi(part);
 		return `${meta}${plainPart}\x1b[39m`;
 	});
 	const paren = (glyph: string) => `${meta}${glyph}\x1b[39m`;
 	return ` ${paren("(")}${parts.join(paren(" • "))}${paren(")")}`;
+}
+
+const QUIET_DETAIL_HINT_RE = / ((?:\x1b\[[0-9;]*m)*)([▸▾])(?:\x1b\[[0-9;]*m)*(\s*)$/;
+
+function revealQuietDetailHintInLine(line: string, expandedOverride?: boolean, hasMore = true): string {
+	const match = QUIET_DETAIL_HINT_RE.exec(line);
+	if (!match) return line;
+	const glyph = match[2];
+	const trailingSpaces = match[3] ?? "";
+	const isExpanded = expandedOverride !== undefined ? expandedOverride : glyph === "▾";
+	const hint = toolOutputDetailHint(undefined as any, isExpanded, hasMore, true);
+	const before = line.slice(0, match.index);
+	if (!trailingSpaces) return `${before}${hint}`;
+	// Preserve padded row width when ToolText padded the line with trailing spaces.
+	const targetWidth = visibleWidth(line);
+	const replaced = `${before}${hint}`;
+	const gap = targetWidth - visibleWidth(replaced);
+	return gap > 0 ? `${replaced}${" ".repeat(gap)}` : truncateToWidth(replaced, targetWidth, "", false);
 }
 
 /** " • ctrl+o to toggle", for text that is already in parentheses ("… (12 more lines • …)"). */
@@ -2188,11 +2276,14 @@ function mouseLayoutTarget(
 function toggleGroupedTools(group: any, tools: any[], event?: TuiMouseEvent): { handled: true } | undefined {
 	const targets = tools.filter((tool) => typeof tool?.setExpanded === "function");
 	if (targets.length === 0) return undefined;
-	// Shown open (any call expanded) → close all; shown closed → open all.
-	const expanded = !targets.some((tool) => tool.expanded === true);
-	keepClickedRowInPlace(targets.find((tool) => tool?.ui)?.ui, expanded, group, event);
-	for (const tool of targets) tool.setExpanded(expanded);
-	if (Array.isArray(group?.tools)) group.expanded = group.tools.some((tool: any) => tool?.expanded === true);
+	// Shown open (group or any call expanded) -> close the whole group; collapsed -> open compact list.
+	const currentlyOpen = group?.expanded === true || targets.some((tool) => tool.expanded === true);
+	const nextOpen = !currentlyOpen;
+	keepClickedRowInPlace(targets.find((tool) => tool?.ui)?.ui, nextOpen, group, event);
+	if (group) group.expanded = nextOpen;
+	if (!nextOpen) {
+		for (const tool of targets) tool.setExpanded(false);
+	}
 	group.invalidate?.();
 	const ui = targets.find((tool) => typeof tool?.ui?.requestRender === "function")?.ui;
 	ui?.requestRender?.();
@@ -2605,29 +2696,7 @@ let sessionStartMs: number | undefined;
 let userTurnCount = 0;
 
 function formatWorkedDuration(ms: number): string {
-	const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0);
-	if (safeMs < 60_000) {
-		return `${Math.max(0, Math.floor(safeMs / 1000))}s`;
-	}
-	let days = Math.floor(safeMs / 86_400_000);
-	let hours = Math.floor((safeMs % 86_400_000) / 3_600_000);
-	let minutes = Math.floor((safeMs % 3_600_000) / 60_000);
-	let seconds = Math.round((safeMs % 60_000) / 1000);
-	if (seconds === 60) {
-		seconds = 0;
-		minutes++;
-	}
-	if (minutes === 60) {
-		minutes = 0;
-		hours++;
-	}
-	if (hours === 24) {
-		hours = 0;
-		days++;
-	}
-	if (days > 0) return `${days}d ${hours}h ${minutes}m`;
-	if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
-	return `${minutes}m ${seconds}s`;
+	return formatCompactDuration(ms, { subsecond: "sec", padSeconds: true });
 }
 
 function formatThoughtDuration(ms: number): string {
@@ -2636,19 +2705,9 @@ function formatThoughtDuration(ms: number): string {
 	return formatWorkedDuration(safeMs);
 }
 
-/** Session-total duration: seconds are always shown; minutes and hours are
- *  added only once the session has actually lasted that long.
- *  e.g. 45s, 12m 30s, 1h 12m 30s. */
+/** Session-total duration: consistent compact format (e.g. 45s, 12m 30s, 1h 12m 30s). */
 function formatSessionTotal(ms: number): string {
-	const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0);
-	const totalSeconds = Math.floor(safeMs / 1000);
-	const seconds = totalSeconds % 60;
-	const totalMinutes = Math.floor(totalSeconds / 60);
-	const minutes = totalMinutes % 60;
-	const hours = Math.floor(totalMinutes / 60);
-	if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
-	if (totalMinutes > 0) return `${minutes}m ${seconds}s`;
-	return `${seconds}s`;
+	return formatCompactDuration(ms, { subsecond: "sec", padSeconds: true });
 }
 
 function pluralizeTurns(n: number): string {
@@ -2874,12 +2933,21 @@ function assistantListBulletMarker(marker: string): string {
 	return marker;
 }
 
+const OSC8_LINK_RE = /\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+function stripOsc8Links(text: string): string {
+	return text.includes("\x1b]8;") ? text.replace(OSC8_LINK_RE, "") : text;
+}
+
 function copySafeMarkdownTheme(theme: MarkdownThemeLike): MarkdownThemeLike {
 	const listBullet = theme.listBullet;
+	const origLink = theme.link;
+	const origLinkUrl = theme.linkUrl;
 	return {
 		...theme,
-		link: (text: string) => stripAnsi(text),
-		linkUrl: (text: string) => stripAnsi(text),
+		// Preserve link color and underline styling; strip only OSC 8 terminal hyperlinks for clean clipboard copies.
+		link: (text: string) => stripOsc8Links(origLink ? origLink(text) : text),
+		linkUrl: (text: string) => stripOsc8Links(origLinkUrl ? origLinkUrl(text) : text),
 		listBullet: listBullet
 			? (marker: string) => listBullet(assistantListBulletMarker(marker))
 			: (marker: string) => assistantListBulletMarker(marker),
@@ -3216,12 +3284,23 @@ function formatMathForDisplay(raw: string, multiline = true): string {
 	return multiline ? lines.join("\n") : lines.join(" ");
 }
 
-function renderMathBlock(raw: string, width: number, theme: MarkdownThemeLike): string[] {
-	const safeWidth = Math.max(1, width);
+function renderMathBlock(raw: string, width: number, _theme: MarkdownThemeLike): string[] {
+	const safeWidth = Math.max(1, Number.isFinite(width) ? Math.floor(width) : 1);
 	const formatted = formatMathForDisplay(raw, true) || raw;
+	if (safeWidth <= 3) {
+		return formatted
+			.split("\n")
+			.flatMap((line) => wrapTextWithAnsi(line, safeWidth))
+			.map((part) => clampLineWidth(part, safeWidth));
+	}
+	const rail = copySkip(`${BORDER_COLOR}│${TRANSPARENT_RESET}  `);
+	const bodyWidth = Math.max(1, safeWidth - 3);
 	return formatted
 		.split("\n")
-		.flatMap((line) => wrapTextWithAnsi(theme.bold(line), safeWidth));
+		.flatMap((line) => {
+			const wrapped = wrapTextWithAnsi(line, bodyWidth);
+			return (wrapped.length > 0 ? wrapped : [""]).map((part) => clampLineWidth(`${rail}${part}`, safeWidth));
+		});
 }
 
 function isMarkdownFenceHeaderLine(trimmed: string): { char: "`" | "~"; len: number } | undefined {
@@ -4094,13 +4173,18 @@ function cleanUserMessageLine(line: string): string {
 const USER_PROMPT_MARK = "❯";
 const USER_MESSAGE_PAD = 3;
 
-/** Background escape for the prompt band, or "" when the theme has no distinct userMessageBg. */
+/** Background escape for the prompt band, synthesizing a subtle landmark band if the theme lacks one. */
 function userMessageBandAnsi(): string {
 	const theme = getGlobalPiTheme();
+	const defaults = theme ? terminalDefaultColors(theme) : null;
+	const light = !!theme && isLightThemeBackground(theme);
+	const surface = defaults?.background ?? (light ? LIGHT_FALLBACK_BG : DARK_FALLBACK_BG);
+	const fg = defaults?.foreground ?? (light ? LIGHT_FALLBACK_FG : DARK_FALLBACK_FG);
 	const band = themeTokenRgb(theme, "userMessageBg");
-	const terminal = terminalDefaultColors(theme)?.background;
-	if (!band || (terminal && rgbToHex(band) === rgbToHex(terminal))) return "";
-	return rgbBgAnsi(theme, band);
+	if (band && contrastRatio(band, surface) >= 1.08) {
+		return rgbBgAnsi(theme, band);
+	}
+	return rgbBgAnsi(theme, mixThemeRgb(surface, fg, light ? 0.05 : 0.07));
 }
 
 function markUserPromptLine(line: string, copyMarked = false): string {
@@ -4479,9 +4563,17 @@ function patchToolFullscreenMouse(): void {
 		const lines = originalRender.call(this, width);
 		if (this[TOOL_HOVER_KEY] !== true || !Array.isArray(lines)) return lines;
 		const titleIndex = lines.findIndex((line: string) => stripAnsi(line).trim().length > 0 && !/^\s*[╭╰─│]+\s*$/.test(stripAnsi(line)));
-		if (titleIndex < 0) return lines;
+		const hintIndex = lines.findIndex((line: string) => QUIET_DETAIL_HINT_RE.test(line));
+		if (titleIndex < 0 && hintIndex < 0) return lines;
 		const rendered = lines.slice();
-		rendered[titleIndex] = brightenRenderedLine(rendered[titleIndex]);
+		const touched = new Set<number>();
+		for (const idx of [titleIndex, hintIndex]) {
+			if (idx < 0 || touched.has(idx)) continue;
+			touched.add(idx);
+			let line = idx === hintIndex ? revealQuietDetailHintInLine(rendered[idx], this.expanded === true, true) : rendered[idx];
+			line = brightenRenderedLine(line);
+			rendered[idx] = width > 0 ? clampLineWidth(line, width) : line;
+		}
 		return rendered;
 	};
 	// Pi wraps a row's result in a MouseRegion that flips `expanded` on every left click. Route
@@ -4525,7 +4617,15 @@ const TOOL_MOUSE_EVENT_KEY = Symbol.for("pi-claude-style-tools:tool-mouse-event"
 
 function toggleToolRowByClick(tool: any, event: TuiMouseEvent): { handled: true } | undefined {
 	const group = tool[COMPONENT_PARENT];
-	if (group?.constructor?.name === "ToolGroupComponent") return toggleGroupedTools(group, Array.isArray(group.tools) ? group.tools : [tool], event);
+	if (group?.constructor?.name === "ToolGroupComponent") {
+		if (group.expanded === true) {
+			if (!toggleExpandedComponent(tool, event)) return undefined;
+			group.clearRenderCache?.();
+			requestComponentRender(tool);
+			return { handled: true };
+		}
+		return toggleGroupedTools(group, Array.isArray(group.tools) ? group.tools : [tool], event);
+	}
 	if (!toggleExpandedComponent(tool, event)) return undefined;
 	requestComponentRender(tool);
 	return { handled: true };
@@ -4749,12 +4849,47 @@ function patchToolExecutionRenderers(): void {
 	proto[TOOL_EXECUTION_PATCH_FLAG] = true;
 }
 
+/** Collapse middle directory segments so deep paths keep their root anchor and full filename. */
+export function truncatePathMiddle(filePath: string, maxCols = 64): string {
+	if (!filePath) return "";
+	if (maxCols <= 0) return "";
+	if (visibleWidth(filePath) <= maxCols) return filePath;
+	const parts = filePath.split("/");
+	if (parts.length <= 2) {
+		if (parts.length === 2 && parts[1]) {
+			const tailOnly = `…/${parts[1]}`;
+			if (visibleWidth(tailOnly) <= maxCols) return tailOnly;
+		}
+		return truncateToWidth(filePath, maxCols, "…", false);
+	}
+	const first = parts[0] === "" && parts.length > 1 ? `/${parts[1]}` : parts[0];
+	const firstIndex = parts[0] === "" && parts.length > 1 ? 1 : 0;
+	const tail = parts[parts.length - 1];
+	const minWithHead = `${first}/…/${tail}`;
+	if (visibleWidth(minWithHead) <= maxCols) {
+		let suffix = tail;
+		for (let i = parts.length - 2; i > firstIndex; i--) {
+			const candidateTail = `${parts[i]}/${suffix}`;
+			if (visibleWidth(`${first}/…/${candidateTail}`) <= maxCols) {
+				suffix = candidateTail;
+			} else {
+				break;
+			}
+		}
+		return `${first}/…/${suffix}`;
+	}
+	const tailEllipsis = `…/${tail}`;
+	if (visibleWidth(tailEllipsis) <= maxCols) return tailEllipsis;
+	return truncateToWidth(tail, maxCols, "…", false);
+}
+
 function shortPath(cwd: string, filePath: string): string {
 	if (!filePath) return "";
 	const rel = relative(cwd, filePath);
-	if (!rel.startsWith("..") && !rel.startsWith("/")) return rel || ".";
-	const home = process.env.HOME ?? "";
-	return home ? filePath.replace(home, "~") : filePath;
+	const shortened = !rel.startsWith("..") && !rel.startsWith("/")
+		? (rel || ".")
+		: (process.env.HOME ? filePath.replace(process.env.HOME, "~") : filePath);
+	return truncatePathMiddle(shortened, 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -4777,6 +4912,18 @@ function toolHeader(tool: string, summary: string, theme: Theme, prefix = "", tr
 
 function liveLineCountTrailing(ctx: any, theme: Theme): string {
 	if (ctx?.isPartial !== true) return "";
+	if (ctx?.state?._toolStatus === "idle") {
+		const raw = typeof ctx?.args?.content === "string"
+			? ctx.args.content
+			: typeof ctx?.args?.code === "string"
+				? ctx.args.code
+				: "";
+		if (raw) {
+			const lines = lineCount(raw);
+			if (lines > 0) return ` ${META_FG}· writing ${lines} lines…${TRANSPARENT_RESET}`;
+		}
+		return ` ${META_FG}· writing args…${TRANSPARENT_RESET}`;
+	}
 	const count = ctx?.state?._liveLineCount;
 	if (typeof count !== "number" || !Number.isFinite(count) || count <= 0) return "";
 	return ` ${theme.fg("muted", `(${lineCountLabel(count)})`)}`;
@@ -5049,7 +5196,7 @@ function patchUiNotifications(ui: any): void {
 			}
 			if (message === "💾 Memory auto-reviewed and updated") {
 				applyThemePaletteIfNeeded(ui.theme);
-				message = `${BORDER_COLOR}✻ Memory auto-reviewed and updated${TRANSPARENT_RESET}`;
+				message = `${META_FG}✻ Memory auto-reviewed and updated${TRANSPARENT_RESET}`;
 			}
 		}
 		return originalNotify.call(this, message, type);
@@ -5138,16 +5285,60 @@ function stripForegroundAnsi(text: string): string {
 
 /**
  * The status line under a tool's label ("Done (3 lines)", "2 matches", "+1 -1 at line 4")
- * in the theme's dim color, as pi-polish draws it. Errors keep their red.
+ * in the theme's dim color, while preserving semantic error/warning/diff-delta colors.
  */
 function toneStatusLine(text: string, theme?: Theme): string {
 	const t = (theme ?? getGlobalPiTheme()) as any;
 	const dim = safeFgAnsi(t, "dim");
 	if (!dim || !text.trim()) return text;
-	const error = safeFgAnsi(t, "error");
-	if ((error && text.includes(error)) || text.includes(TOOL_STATUS_ERROR)) return text;
-	const body = stripForegroundAnsi(text).replace(/\x1b\[0?m/g, (reset) => `${reset}${dim}`);
-	return `${dim}${body}\x1b[39m`;
+	const alwaysSemantic = new Set<string>([TOOL_STATUS_ERROR]);
+	for (const key of ["error", "warning"]) {
+		const ansi = safeFgAnsi(t, key);
+		if (ansi) alwaysSemantic.add(ansi);
+	}
+	const diffSemantic = new Set<string>([FG_ADD, FG_DEL]);
+	for (const key of ["toolDiffAdded", "toolDiffRemoved"]) {
+		const ansi = safeFgAnsi(t, key);
+		if (ansi) diffSemantic.add(ansi);
+	}
+	const tokens = text.split(/(\x1b\[[0-9;]*m)/g);
+	let out = dim;
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (!token) continue;
+		if (!token.startsWith("\x1b[")) {
+			out += token;
+			continue;
+		}
+		if (alwaysSemantic.has(token)) {
+			out += token;
+			continue;
+		}
+		if (diffSemantic.has(token)) {
+			const nextText = tokens[i + 1] ?? "";
+			if (/^[+-]\d+/.test(nextText)) {
+				out += token;
+				continue;
+			}
+		}
+		if (token === "\x1b[0m" || token === "\x1b[m") {
+			out += `${token}${dim}`;
+			continue;
+		}
+		if (token === "\x1b[39m") {
+			if (!out.endsWith(dim)) out += dim;
+			continue;
+		}
+		const stripped = stripForegroundAnsi(token);
+		if (stripped === "") {
+			if (!out.endsWith(dim)) out += dim;
+		} else if (stripped === token) {
+			out += token;
+		} else {
+			out += `${stripped}${dim}`;
+		}
+	}
+	return `${out}\x1b[39m`;
 }
 
 /** `tone`: the first line is a status line (dim); pass false when it is content (a command, a path). */
@@ -5338,67 +5529,92 @@ function blinkDot(ctx: any, theme: Theme): string {
 // File icons — Nerd Font glyphs (requires Nerd Font terminal)
 // ---------------------------------------------------------------------------
 
-const NF_DIR = `\x1b[38;2;100;140;220m\ue5ff\x1b[0m`;
-const NF_DEFAULT = `\x1b[38;2;80;80;80m\uf15b\x1b[0m`;
-
-const EXT_ICON: Record<string, string> = {
-	ts: `\x1b[38;2;49;120;198m\ue628\x1b[0m`,
-	tsx: `\x1b[38;2;49;120;198m\ue7ba\x1b[0m`,
-	js: `\x1b[38;2;241;224;90m\ue74e\x1b[0m`,
-	jsx: `\x1b[38;2;97;218;251m\ue7ba\x1b[0m`,
-	py: `\x1b[38;2;55;118;171m\ue73c\x1b[0m`,
-	rs: `\x1b[38;2;222;165;132m\ue7a8\x1b[0m`,
-	go: `\x1b[38;2;0;173;216m\ue724\x1b[0m`,
-	java: `\x1b[38;2;204;62;68m\ue738\x1b[0m`,
-	rb: `\x1b[38;2;204;52;45m\ue739\x1b[0m`,
-	swift: `\x1b[38;2;255;172;77m\ue755\x1b[0m`,
-	c: `\x1b[38;2;85;154;211m\ue61e\x1b[0m`,
-	cpp: `\x1b[38;2;85;154;211m\ue61d\x1b[0m`,
-	html: `\x1b[38;2;228;77;38m\ue736\x1b[0m`,
-	css: `\x1b[38;2;66;165;245m\ue749\x1b[0m`,
-	scss: `\x1b[38;2;207;100;154m\ue749\x1b[0m`,
-	vue: `\x1b[38;2;65;184;131m\ue6a0\x1b[0m`,
-	svelte: `\x1b[38;2;255;62;0m\ue697\x1b[0m`,
-	json: `\x1b[38;2;241;224;90m\ue60b\x1b[0m`,
-	yaml: `\x1b[38;2;160;116;196m\ue6a8\x1b[0m`,
-	yml: `\x1b[38;2;160;116;196m\ue6a8\x1b[0m`,
-	toml: `\x1b[38;2;160;116;196m\ue6b2\x1b[0m`,
-	md: `\x1b[38;2;66;165;245m\ue73e\x1b[0m`,
-	sh: `\x1b[38;2;137;180;130m\ue795\x1b[0m`,
-	bash: `\x1b[38;2;137;180;130m\ue795\x1b[0m`,
-	zsh: `\x1b[38;2;137;180;130m\ue795\x1b[0m`,
-	lua: `\x1b[38;2;81;160;207m\ue620\x1b[0m`,
-	php: `\x1b[38;2;137;147;186m\ue73d\x1b[0m`,
-	sql: `\x1b[38;2;218;218;218m\ue706\x1b[0m`,
-	xml: `\x1b[38;2;228;77;38m\ue619\x1b[0m`,
-	graphql: `\x1b[38;2;224;51;144m\ue662\x1b[0m`,
-	dockerfile: `\x1b[38;2;56;152;236m\ue7b0\x1b[0m`,
-	lock: `\x1b[38;2;130;130;130m\uf023\x1b[0m`,
-	png: `\x1b[38;2;160;116;196m\uf1c5\x1b[0m`,
-	jpg: `\x1b[38;2;160;116;196m\uf1c5\x1b[0m`,
-	svg: `\x1b[38;2;255;180;50m\uf1c5\x1b[0m`,
-	gif: `\x1b[38;2;160;116;196m\uf1c5\x1b[0m`,
-};
-
-const NAME_ICON: Record<string, string> = {
-	"package.json": `\x1b[38;2;137;180;130m\ue71e\x1b[0m`,
-	"tsconfig.json": `\x1b[38;2;49;120;198m\ue628\x1b[0m`,
-	".gitignore": `\x1b[38;2;222;165;132m\ue702\x1b[0m`,
-	"dockerfile": `\x1b[38;2;56;152;236m\ue7b0\x1b[0m`,
-	"makefile": `\x1b[38;2;130;130;130m\ue615\x1b[0m`,
-	"readme.md": `\x1b[38;2;66;165;245m\ue73e\x1b[0m`,
-	"license": `\x1b[38;2;218;218;218m\ue60a\x1b[0m`,
-};
-
-function fileIcon(fp: string): string {
-	const base = fp.split('/').pop()?.toLowerCase() ?? '';
-	if (NAME_ICON[base]) return `${NAME_ICON[base]} `;
-	const ext = base.includes('.') ? base.split('.').pop() ?? '' : '';
-	return EXT_ICON[ext] ? `${EXT_ICON[ext]} ` : `${NF_DEFAULT} `;
+interface AdaptiveIconEntry {
+	glyph: string;
+	rgb: Rgb;
 }
 
-function dirIcon(): string {
-	return `${NF_DIR} `;
+const NF_DIR: AdaptiveIconEntry = { glyph: "\ue5ff", rgb: { r: 100, g: 140, b: 220 } };
+const NF_DEFAULT: AdaptiveIconEntry = { glyph: "\uf15b", rgb: { r: 115, g: 118, b: 126 } };
+
+const EXT_ICON: Record<string, AdaptiveIconEntry> = {
+	ts: { glyph: "\ue628", rgb: { r: 49, g: 120, b: 198 } },
+	tsx: { glyph: "\ue7ba", rgb: { r: 49, g: 120, b: 198 } },
+	js: { glyph: "\ue74e", rgb: { r: 241, g: 224, b: 90 } },
+	jsx: { glyph: "\ue7ba", rgb: { r: 97, g: 218, b: 251 } },
+	py: { glyph: "\ue73c", rgb: { r: 55, g: 118, b: 171 } },
+	rs: { glyph: "\ue7a8", rgb: { r: 222, g: 165, b: 132 } },
+	go: { glyph: "\ue724", rgb: { r: 0, g: 173, b: 216 } },
+	java: { glyph: "\ue738", rgb: { r: 204, g: 62, b: 68 } },
+	rb: { glyph: "\ue739", rgb: { r: 204, g: 52, b: 45 } },
+	swift: { glyph: "\ue755", rgb: { r: 255, g: 172, b: 77 } },
+	c: { glyph: "\ue61e", rgb: { r: 85, g: 154, b: 211 } },
+	cpp: { glyph: "\ue61d", rgb: { r: 85, g: 154, b: 211 } },
+	html: { glyph: "\ue736", rgb: { r: 228, g: 77, b: 38 } },
+	css: { glyph: "\ue749", rgb: { r: 66, g: 165, b: 245 } },
+	scss: { glyph: "\ue749", rgb: { r: 207, g: 100, b: 154 } },
+	vue: { glyph: "\ue6a0", rgb: { r: 65, g: 184, b: 131 } },
+	svelte: { glyph: "\ue697", rgb: { r: 255, g: 62, b: 0 } },
+	json: { glyph: "\ue60b", rgb: { r: 241, g: 224, b: 90 } },
+	yaml: { glyph: "\ue6a8", rgb: { r: 160, g: 116, b: 196 } },
+	yml: { glyph: "\ue6a8", rgb: { r: 160, g: 116, b: 196 } },
+	toml: { glyph: "\ue6b2", rgb: { r: 160, g: 116, b: 196 } },
+	md: { glyph: "\ue73e", rgb: { r: 66, g: 165, b: 245 } },
+	sh: { glyph: "\ue795", rgb: { r: 137, g: 180, b: 130 } },
+	bash: { glyph: "\ue795", rgb: { r: 137, g: 180, b: 130 } },
+	zsh: { glyph: "\ue795", rgb: { r: 137, g: 180, b: 130 } },
+	lua: { glyph: "\ue620", rgb: { r: 81, g: 160, b: 207 } },
+	php: { glyph: "\ue73d", rgb: { r: 137, g: 147, b: 186 } },
+	sql: { glyph: "\ue706", rgb: { r: 180, g: 186, b: 196 } },
+	xml: { glyph: "\ue619", rgb: { r: 228, g: 77, b: 38 } },
+	graphql: { glyph: "\ue662", rgb: { r: 224, g: 51, b: 144 } },
+	dockerfile: { glyph: "\ue7b0", rgb: { r: 56, g: 152, b: 236 } },
+	lock: { glyph: "\uf023", rgb: { r: 130, g: 130, b: 130 } },
+	png: { glyph: "\uf1c5", rgb: { r: 160, g: 116, b: 196 } },
+	jpg: { glyph: "\uf1c5", rgb: { r: 160, g: 116, b: 196 } },
+	svg: { glyph: "\uf1c5", rgb: { r: 255, g: 180, b: 50 } },
+	gif: { glyph: "\uf1c5", rgb: { r: 160, g: 116, b: 196 } },
+};
+
+const NAME_ICON: Record<string, AdaptiveIconEntry> = {
+	"package.json": { glyph: "\ue71e", rgb: { r: 137, g: 180, b: 130 } },
+	"tsconfig.json": { glyph: "\ue628", rgb: { r: 49, g: 120, b: 198 } },
+	".gitignore": { glyph: "\ue702", rgb: { r: 222, g: 165, b: 132 } },
+	"dockerfile": { glyph: "\ue7b0", rgb: { r: 56, g: 152, b: 236 } },
+	"makefile": { glyph: "\ue615", rgb: { r: 130, g: 130, b: 130 } },
+	"readme.md": { glyph: "\ue73e", rgb: { r: 66, g: 165, b: 245 } },
+	"license": { glyph: "\ue60a", rgb: { r: 180, g: 186, b: 196 } },
+};
+
+const _adaptiveIconCache = new Map<string, string>();
+
+function renderAdaptiveIcon(entry: AdaptiveIconEntry, theme?: any): string {
+	const t = theme ?? _lastSeenTheme ?? getGlobalPiTheme();
+	const defaults = t ? terminalDefaultColors(t) : null;
+	const light = t ? isLightThemeBackground(t) : false;
+	const surface = defaults?.background ?? (light ? LIGHT_FALLBACK_BG : DARK_FALLBACK_BG);
+	const fg = defaults?.foreground ?? (light ? LIGHT_FALLBACK_FG : DARK_FALLBACK_FG);
+	const mode = typeof t?.getColorMode === "function" ? t.getColorMode() : "truecolor";
+	const key = `${entry.glyph}|${rgbToHex(entry.rgb)}|${rgbToHex(surface)}|${rgbToHex(fg)}|${mode}`;
+	let rendered = _adaptiveIconCache.get(key);
+	if (!rendered) {
+		const adjusted = ensureContrastRgb(entry.rgb, surface, fg, 3.5);
+		rendered = `${rgbFgAnsi(t, adjusted)}${entry.glyph}\x1b[39m`;
+		if (_adaptiveIconCache.size > 256) _adaptiveIconCache.clear();
+		_adaptiveIconCache.set(key, rendered);
+	}
+	return rendered;
+}
+
+function fileIcon(fp: string, theme?: any): string {
+	const base = fp.split('/').pop()?.toLowerCase() ?? '';
+	if (NAME_ICON[base]) return `${renderAdaptiveIcon(NAME_ICON[base], theme)} `;
+	const ext = base.includes('.') ? base.split('.').pop() ?? '' : '';
+	return EXT_ICON[ext] ? `${renderAdaptiveIcon(EXT_ICON[ext], theme)} ` : `${renderAdaptiveIcon(NF_DEFAULT, theme)} `;
+}
+
+function dirIcon(theme?: any): string {
+	return `${renderAdaptiveIcon(NF_DIR, theme)} `;
 }
 
 function lineCount(text: string): number {
@@ -5631,9 +5847,11 @@ function bashCommandLines(presentation: BashCommandPresentation, expanded: boole
 	return lines;
 }
 
-function renderBashCommandBlock(presentation: BashCommandPresentation, expanded: boolean, theme: Theme, commandInHeader: boolean): string {
+function renderBashCommandBlock(presentation: BashCommandPresentation, expanded: boolean, theme: Theme, commandInHeader: boolean, muted = false): string {
 	const lines = bashCommandLines(presentation, expanded, commandInHeader);
-	const body = lines.map((line) => theme.fg("accent", line || " ")).join("\n");
+	const body = lines
+		.map((line) => (muted ? `${SECONDARY_FG}${line || " "}${TRANSPARENT_RESET}` : theme.fg("accent", line || " ")))
+		.join("\n");
 	// The command itself, not a status line: keep its color.
 	return expanded ? withBranch(body, theme, false, true, false) : withClippedBranch(body, theme, true, false);
 }
@@ -5683,6 +5901,9 @@ function buildPreviewText(
 	}
 	if (expanded && totalLineCount > maxLines) {
 		text += `\n${theme.fg("warning", `(display capped at ${maxLines} lines${deepExpandHint()})`)}`;
+	}
+	if (expanded && limit > 30) {
+		text += `\n${META_FG}▴ collapse (${totalLineCount} lines)${TRANSPARENT_RESET}`;
 	}
 	return text;
 }
@@ -6043,8 +6264,8 @@ let FG_RULE = "\x1b[38;2;50;50;50m";
 // hairline (├ └ │, code rails, rules), meta (Turn took, elapsed, hints, lang labels),
 // secondary (thinking body, settled tool summaries), emphasis (hover & primary marks).
 type ChromeKind = "hairline" | "meta" | "secondary" | "emphasis";
-const CHROME_CONTRAST_DARK: Record<ChromeKind, number> = { hairline: 1.85, meta: 2.65, secondary: 3.8, emphasis: 8.0 };
-const CHROME_CONTRAST_LIGHT: Record<ChromeKind, number> = { hairline: 1.7, meta: 2.8, secondary: 4.2, emphasis: 9.5 };
+const CHROME_CONTRAST_DARK: Record<ChromeKind, number> = { hairline: 1.85, meta: 3.2, secondary: 4.5, emphasis: 8.5 };
+const CHROME_CONTRAST_LIGHT: Record<ChromeKind, number> = { hairline: 1.7, meta: 3.4, secondary: 4.8, emphasis: 9.5 };
 const DARK_FALLBACK_BG = { r: 22, g: 22, b: 22 };
 const DARK_FALLBACK_FG = { r: 226, g: 224, b: 220 };
 const LIGHT_FALLBACK_BG = { r: 250, g: 250, b: 248 };
@@ -6326,14 +6547,19 @@ function deriveDiffPaletteFromThemeColors(theme: any): boolean {
 	const del = themeTokenRgb(theme, "toolDiffRemoved");
 	const surface = diffSurfaceRgb(theme);
 	if (!add || !del || !surface) return false;
-	const tint = DIFF_TINT[isLightThemeBackground(theme) ? "light" : "dark"];
+	const light = isLightThemeBackground(theme);
+	const tint = DIFF_TINT[light ? "light" : "dark"];
+	const textFg = themeTokenRgb(theme, "text")
+		?? terminalDefaultColors(theme)?.foreground
+		?? (light ? LIGHT_FALLBACK_FG : DARK_FALLBACK_FG);
 	const bg = (color: Rgb, amount: number) => rgbBgAnsi(theme, mixThemeRgb(surface, color, amount));
+	const wordBg = (color: Rgb, amount: number) => rgbBgAnsi(theme, capBgTintForContrast(surface, color, amount, textFg, 4.5));
 	FG_ADD = rgbFgAnsi(theme, add);
 	FG_DEL = rgbFgAnsi(theme, del);
 	BG_ADD = bg(add, tint.line.add);
 	BG_DEL = bg(del, tint.line.del);
-	BG_ADD_W = bg(add, tint.word.add);
-	BG_DEL_W = bg(del, tint.word.del);
+	BG_ADD_W = wordBg(add, tint.word.add);
+	BG_DEL_W = wordBg(del, tint.word.del);
 	BG_GUTTER_ADD = bg(add, tint.gutter.add);
 	BG_GUTTER_DEL = bg(del, tint.gutter.del);
 	return true;
@@ -7256,7 +7482,8 @@ async function renderUnifiedNow(
 	let oldIndex = 0;
 	let newIndex = 0;
 	let index = 0;
-	const out: string[] = [diffRule(tw)];
+	const hasOuterOutlines = toolBackgroundMode === "outlines";
+	const out: string[] = hasOuterOutlines ? [] : [diffRule(tw)];
 	if (diff.simplified) out.push(`${FG_DIM}(large change: simplified line diff)${D_RST}`);
 
 	function emitRow(num: number | null, sign: string, gutterBg: string, signFg: string, body: string, bodyBg = ""): void {
@@ -7285,7 +7512,7 @@ async function renderUnifiedNow(
 		}
 		if (line.type === "ctx") {
 			const hl = oldHL[oldIndex] ?? line.content;
-			emitRow(line.newNum, " ", BG_BASE, dc.fgCtx, `${BG_BASE}${D_DIM}${hl}`, BG_BASE);
+			emitRow(line.newNum, " ", BG_BASE, dc.fgCtx, `${BG_BASE}${hl}`, BG_BASE);
 			oldIndex++;
 			newIndex++;
 			index++;
@@ -7316,7 +7543,7 @@ async function renderUnifiedNow(
 		for (const a of adds) emitRow(a.l.newNum, "+", BG_GUTTER_ADD, `${dc.fgAdd}${D_BOLD}`, `${BG_ADD}${canHL ? a.hl : a.l.content}`, BG_ADD);
 	}
 
-	out.push(diffRule(tw));
+	if (toolBackgroundMode !== "outlines") out.push(diffRule(tw));
 	if (diff.lines.length > vis.length) out.push(`${BG_BASE}${FG_DIM}  ${collapsedDiffHint(diff.lines.length - vis.length, 0, tw)}${D_RST}`);
 	return out.join("\n");
 }
@@ -7423,17 +7650,18 @@ async function renderSplitNow(
 		let body: string;
 		if (ranges && ranges.length > 0) body = injectBg(hl, ranges, cBg, isDel ? BG_DEL_W : BG_ADD_W);
 		else if (isDel || isAdd) body = `${cBg}${hl}`;
-		else body = `${BG_BASE}${D_DIM}${hl}`;
+		else body = `${BG_BASE}${hl}`;
 		const gutter = `${border}${gBg}${lnum(num, nw, numFg)}${sFg}${D_BOLD}${sign} ${D_RST}${FG_RULE}│${D_RST} `;
 		const contGutter = `${border}${gBg}${" ".repeat(nw + 2)}${D_RST}${FG_RULE}│${D_RST} `;
 		return { gutter, contGutter, bodyRows: wrapAnsi(tabs(body), cw, splitWrapRows, cBg) };
 	}
 
+	const hasOuterOutlines = toolBackgroundMode === "outlines";
 	const out: string[] = [];
 	const hdrOld = `${BG_BASE}${" ".repeat(Math.max(0, nw - 2))}${dc.fgDel}${D_DIM}old${D_RST}`;
 	const hdrNew = `${BG_BASE}${" ".repeat(Math.max(0, nw - 2))}${dc.fgAdd}${D_DIM}new${D_RST}`;
 	out.push(`${BG_BASE}${hdrOld}${" ".repeat(Math.max(0, half - nw - 1))}${FG_RULE}┊${D_RST}${hdrNew}`);
-	out.push(`${diffRule(half)}${FG_RULE}┊${D_RST}${diffRule(half)}`);
+	if (!hasOuterOutlines) out.push(`${diffRule(half)}${FG_RULE}┊${D_RST}${diffRule(half)}`);
 
 	for (const row of vis) {
 		const leftLine = row.left;
@@ -7471,7 +7699,7 @@ async function renderSplitNow(
 		}
 	}
 
-	out.push(`${diffRule(half)}${FG_RULE}┊${D_RST}${diffRule(half)}`);
+	if (!hasOuterOutlines) out.push(`${diffRule(half)}${FG_RULE}┊${D_RST}${diffRule(half)}`);
 	if (diff.simplified) out.push(`${FG_DIM}(large change: simplified line diff)${D_RST}`);
 	if (totalRows > vis.length) out.push(`${BG_BASE}${FG_DIM}  ${collapsedDiffHint(totalRows - vis.length, 0, tw)}${D_RST}`);
 	return out.join("\n");
@@ -8272,6 +8500,7 @@ function renderFabricCall(args: any, kernel: string, theme: Theme, ctx: any): Co
 }
 
 function renderCodeCall(source: string, theme: Theme, ctx: any, language: string, label?: string, summary = ""): Container {
+	applyThemePaletteIfNeeded(theme);
 	syncToolCallStatus(ctx);
 	const component = ctx.lastComponent instanceof Container ? ctx.lastComponent : new Container();
 	component.clear();
@@ -8279,8 +8508,9 @@ function renderCodeCall(source: string, theme: Theme, ctx: any, language: string
 	if (label) {
 		component.addChild(makeText(undefined, toolHeader(label, summary, theme, toolStatusDot(ctx, theme), trailing)));
 	} else {
-		const status = ctx.isPartial ? "◆ CODEMODE · RUNNING" : ctx.isError ? "× CODEMODE · FAILED" : "✓ CODEMODE · COMPLETE";
-		component.addChild(makeText(undefined, toolHeader(status, "", theme, "", trailing)));
+		const statusLabel = ctx.isPartial ? "running" : ctx.isError ? "failed" : "completed";
+		const statusSummary = `${META_FG}${statusLabel}${TRANSPARENT_RESET}`;
+		component.addChild(makeText(undefined, toolHeader("Codemode", statusSummary, theme, toolStatusDot(ctx, theme), trailing, "text")));
 	}
 	const code = source.replace(/\r/g, "").trimEnd();
 	if (code && (ctx.expanded || codemodePreviewLimit() > 0)) {
@@ -8319,7 +8549,7 @@ function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded:
 		let line = `${theme.fg(color, icon)} ${name}${summary}`;
 		const ms = call.durationMs;
 		if (typeof ms === "number" && Number.isFinite(ms) && ms >= 0) {
-			const duration = ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+			const duration = formatCompactDuration(ms, { subsecond: "ms", padSeconds: true });
 			line += theme.fg("dim", ` · ${duration}`);
 		}
 		component.addChild(makeText(undefined, branchIndent(line, false, theme)));
@@ -9817,7 +10047,7 @@ export default function (pi: ExtensionAPI) {
 				const terminalLine = `terminal colors: ${terminalThemeEnabled(cmdCwd) ? "on" : "off"} (/cc-theme terminal on|off)`;
 				if (raw === "status" && current) {
 					const settings = readSettings(cmdCwd);
-					const verbKey = settings.spinnerVerbColor || "borderAccent";
+					const verbKey = settings.spinnerVerbColor || "accent";
 					const statusKey = settings.spinnerStatusColor || "muted";
 					const verbAnsi = safeFgAnsi(theme, verbKey) ?? safeFgAnsi(theme, "accent");
 					const statusAnsi = safeFgAnsi(theme, statusKey) ?? safeFgAnsi(theme, "muted");
@@ -9898,7 +10128,7 @@ export default function (pi: ExtensionAPI) {
 						description:
 							c === "verb" ? "Set the color key used for the spinner verb (e.g. 'Cooking…')"
 							: c === "status" ? "Set the color key used for the spinner status suffix"
-							: c === "reset" ? "Reset both verb and status to defaults (borderAccent, muted)"
+							: c === "reset" ? "Reset both verb and status to defaults (accent, muted)"
 							: "Preview every theme color key with its current sample",
 					}));
 			}
@@ -9917,7 +10147,7 @@ export default function (pi: ExtensionAPI) {
 			const sub = (parts[0] ?? "").toLowerCase();
 			const theme = ctx.hasUI ? (ctx.ui.theme as any) : null;
 			const settings = readSettings(cmdCwd);
-			const currentVerb = settings.spinnerVerbColor || "borderAccent";
+			const currentVerb = settings.spinnerVerbColor || "accent";
 			const currentStatus = settings.spinnerStatusColor || "muted";
 
 			if (!sub || sub === "preview") {
@@ -9963,7 +10193,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				if (ctx.hasUI) {
-					ctx.ui.notify(`Spinner colors reset to defaults (verb=borderAccent, status=muted)${clearedProject ? " (cleared user and .pi/settings.json)" : ""}`, "info");
+					ctx.ui.notify(`Spinner colors reset to defaults (verb=accent, status=muted)${clearedProject ? " (cleared user and .pi/settings.json)" : ""}`, "info");
 				}
 				return;
 			}
@@ -10123,7 +10353,7 @@ export default function (pi: ExtensionAPI) {
 			if (details?.truncation?.truncated) text += theme.fg("warning", " (truncated)");
 			if (!expanded && mode === "summary") return makeText(ctx.lastComponent, withBranch(text, theme));
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
-			text += `\n${buildPreviewText(lines, false, theme, previewLimit(), lines.length, (line) => theme.fg("dim", line || " "))}`;
+			text += `\n${buildPreviewText(lines, true, theme, previewLimit(), lines.length, (line) => theme.fg("dim", line || " "))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
 	});
@@ -10209,11 +10439,11 @@ export default function (pi: ExtensionAPI) {
 			const presentation = settled ? cachedBashPresentation(command) : buildBashCommandPresentation(command);
 			const fileEdit = settled ? cachedBashFileEdit(command) : undefined;
 			if (fileEdit) {
-				const commandBlock = renderBashCommandBlock(presentation, ctx.expanded === true, theme, false);
+				const label = bashIntentLabel(args, ctx);
+				const commandBlock = renderBashCommandBlock(presentation, ctx.expanded === true, theme, false, Boolean(label));
 				const rowCwd = ctx.cwd ?? cwd;
 				const trailing = bashHeaderTrailing(ctx, theme);
 				const header = bashFileEditHeader(fileEdit, ctx.state?._bashFileEdits, theme, rowCwd, (path) => shortPath(rowCwd, path), toolStatusDot(ctx, theme), "");
-				const label = bashIntentLabel(args, ctx);
 				const withIntent = `${header}${label ? theme.fg("text", ` — ${label}`) : ""}${trailing}`;
 				return makeText(ctx.lastComponent, commandBlock ? `${withIntent}\n${commandBlock}` : withIntent);
 			}
@@ -10222,7 +10452,7 @@ export default function (pi: ExtensionAPI) {
 			const status = ctx?.state?._toolStatus;
 			const label = bashIntentLabel(args, ctx);
 			const showCommand = label || ctx.expanded === true || (ctx.argsComplete === true && (status === "pending" || status === "error"));
-			const commandBlock = command && showCommand ? renderBashCommandBlock(presentation, ctx.expanded === true, theme, !label) : "";
+			const commandBlock = command && showCommand ? renderBashCommandBlock(presentation, ctx.expanded === true, theme, !label, Boolean(label)) : "";
 			const headerSummary = label || (ctx.expanded === true && commandBlock ? describeBashSource(presentation) : summary);
 			const header = toolHeader(
 				"Bash",
@@ -10305,7 +10535,7 @@ export default function (pi: ExtensionAPI) {
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(text, theme));
 			const collapsed = bashCollapsedLimit();
 			if (rewrite) text += `\n${formatRtkRewriteDetails(rewrite, theme)}`;
-			text += `\n${buildPreviewText(nonEmpty.lines, false, theme, collapsed, nonEmpty.total, (line) => theme.fg("dim", line))}`;
+			text += `\n${buildPreviewText(nonEmpty.lines, true, theme, collapsed, nonEmpty.total, (line) => theme.fg("dim", line))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
 	});
@@ -10363,7 +10593,7 @@ export default function (pi: ExtensionAPI) {
 			if (details?.truncation?.truncated) text += theme.fg("warning", " (truncated)");
 			if (!expanded && mode === "count") return makeText(ctx.lastComponent, withBranch(text, theme));
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
-			text += `\n${buildPreviewText(matches, false, theme, previewLimit(), matches.length, (line) => theme.fg("dim", line))}`;
+			text += `\n${buildPreviewText(matches, true, theme, previewLimit(), matches.length, (line) => theme.fg("dim", line))}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
 		},
 	});
@@ -10420,17 +10650,23 @@ export default function (pi: ExtensionAPI) {
 			if (!expanded && mode === "count") return makeText(ctx.lastComponent, withBranch(text, theme));
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
 			// Expanded: grouped find results with icons
-			const maxShow = previewLimit();
+			const maxShow = collapsedPreviewCount(expanded, previewLimit());
 			const shown = items.slice(0, maxShow);
 			const findLines: string[] = [];
 			for (let i = 0; i < shown.length; i++) {
 				const item = shown[i].trim();
-				const icon = fileIcon(item);
+				const icon = fileIcon(item, theme);
 				findLines.push(`  ${icon}${theme.fg("dim", item)}`);
 			}
 			const remaining = items.length - shown.length;
 			if (remaining > 0) {
-				findLines.push(`  ${theme.fg("muted", `… ${remaining} more files`)}`);
+				findLines.push(`  ${theme.fg("muted", `... (${remaining} more files${inlineDetailHint(expanded, true)})`)}`);
+			}
+			if (expanded && items.length > maxShow) {
+				findLines.push(`  ${theme.fg("warning", `(display capped at ${maxShow} lines${deepExpandHint()})`)}`);
+			}
+			if (expanded && shown.length > 30) {
+				findLines.push(`  ${META_FG}▴ collapse (${items.length} files)${TRANSPARENT_RESET}`);
 			}
 			text += `\n${findLines.join('\n')}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));
@@ -10482,22 +10718,29 @@ export default function (pi: ExtensionAPI) {
 			if (items.length === 0) return makeText(ctx.lastComponent, withBranch(theme.fg("muted", "empty directory"), theme));
 			let text = theme.fg("muted", `${items.length} entries`);
 			if (!expanded) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
-			// Expanded: tree-view with icons
-			const maxShow = previewLimit();
+			// Expanded: tree-view with icons using unified bare ├ / └ connectors
+			const maxShow = collapsedPreviewCount(expanded, previewLimit());
 			const shown = items.slice(0, maxShow);
+			const rule = currentToolBranchAnsi(theme);
 			const treeLines: string[] = [];
 			for (let i = 0; i < shown.length; i++) {
 				const item = shown[i];
 				const isDir = item.endsWith("/");
 				const isLast = i === shown.length - 1 && items.length <= maxShow;
-				const prefix = isLast ? `${FG_RULE}\u2514\u2500\u2500${D_RST} ` : `${FG_RULE}\u251c\u2500\u2500${D_RST} `;
-				const icon = isDir ? dirIcon() : fileIcon(item);
+				const prefix = isLast ? `${rule}└${TRANSPARENT_RESET} ` : `${rule}├${TRANSPARENT_RESET} `;
+				const icon = isDir ? dirIcon(theme) : fileIcon(item, theme);
 				const name = isDir ? theme.fg("accent", theme.bold(item)) : theme.fg("dim", item);
 				treeLines.push(`${prefix}${icon}${name}`);
 			}
 			const remaining = items.length - shown.length;
 			if (remaining > 0) {
-				treeLines.push(`${FG_RULE}\u2514\u2500\u2500${D_RST} ${theme.fg("muted", `\u2026 ${remaining} more entries`)}`);
+				treeLines.push(`${rule}└${TRANSPARENT_RESET} ${theme.fg("muted", `... (${remaining} more entries${inlineDetailHint(expanded, true)})`)}`);
+			}
+			if (expanded && items.length > maxShow) {
+				treeLines.push(`  ${theme.fg("warning", `(display capped at ${maxShow} lines${deepExpandHint()})`)}`);
+			}
+			if (expanded && shown.length > 30) {
+				treeLines.push(`  ${META_FG}▴ collapse (${items.length} entries)${TRANSPARENT_RESET}`);
 			}
 			text += `\n${treeLines.join('\n')}`;
 			return makeText(ctx.lastComponent, withBranch(text, theme));

@@ -15,9 +15,9 @@ Terminal colors need pi 1.4 or newer. The package was called `pi-claude-style-to
 
 ## Tool calls
 
-Consecutive tool calls collapse into one sentence, such as `Read 2 files, ran 1 shell command`. While they run, the row reads `Reading 2 files, running 1 shell command… · 3s` and shows the call in progress below it. A failed call turns the dot red and adds `· 1 failed`.
+Consecutive tool calls collapse into one sentence, such as `Read 2 files, ran 1 shell command`. While they run, the row reads `Reading 2 files, running 1 shell command… · 3s` and shows the call in progress below it (with `(+N more)` when multiple calls run in parallel). Failed calls turn the dot red, add `· 1 failed`, and surface the failed call and error snippet right underneath without requiring a full expand.
 
-Click a row (in pi's fullscreen mode) or press `Ctrl+O` to see every call and its output. `Ctrl+Shift+O` raises the preview limits for long outputs. A row stays where you clicked it, and the view scrolls only as far as needed to show what opened.
+Click a row (in pi's fullscreen mode) or press `Ctrl+O` to open the group or see every call and its output; inside an expanded group, click an individual call to expand or collapse just that item, or click the group header to close all. Folded rows show a quiet `▸` (`▾` when open) that reveals shortcut hints on hover, and long expanded outputs add a clickable `▴ collapse` footer at the bottom. `Ctrl+Shift+O` raises the preview limits for long outputs. A row stays where you clicked it, and the view scrolls only as far as needed to show what opened.
 
 ![Clicking a grouped row and a thinking row to expand them](https://raw.githubusercontent.com/FammasMaz/pi-cc-tools/master/docs/media/click-to-expand.gif)
 
@@ -81,7 +81,7 @@ With [pi-subagents](https://github.com/tintinweb/pi-subagents), `Agent` calls ge
 ## Smaller things
 
 - Past prompts are a single highlighted line starting with `❯`, and the input line gets the same marker.
-- In pi's fullscreen mode, selecting text copies only the text: code box borders, the indent pi adds to code, and the `●`, `❯` and `∴` markers in front of replies, prompts and thinking stay out of the clipboard. In regular mode the terminal does the copying, so it copies what is on screen.
+- In pi's fullscreen mode, selecting text copies only the text: left code rails (including soft-wrapped continuation rails), the indent pi adds to code, and the `●`, `❯` and `∴` markers in front of replies, prompts and thinking stay out of the clipboard. In regular mode the terminal does the copying, so it copies what is on screen.
 - LaTeX math in replies is shown with Unicode symbols.
 - RTK command rewrites appear as a muted `(RTK)` badge on the bash row.
 - `apply_patch` calls show their parsed patch as a diff before they run.
@@ -135,7 +135,7 @@ Settings are read from `.pi/settings.json` in the project and from the agent set
 
 The screenshots on this page use `"toolBackground": "transparent"`.
 
-Codemode uses the same bold title and theme color as other tools. The heading shows whether the script is running, complete or failed. The script appears first, followed by its tool calls in invocation order. Each call starts with its status (… running, ✓ succeeded, ✗ failed, ⊘ cancelled), followed by the bold tool name and arguments. The row ends with the call’s recorded duration as soon as the call finishes (for example, `28ms` or `1.2s`). Bash calls use the recorded purpose (`displaySummary`), when available, as their argument summary. The script’s own output is folded below the list. Click the output row or press `Ctrl+O` to expand or collapse it. The `codemodePreviewLines` setting controls how many wrapped lines of source appear in the collapsed view.
+Codemode uses the standard `● Codemode` heading (`running`, `completed`, or `failed`), bold title, theme color, and `toolBackground` framing like other tools. The script appears first, followed by its tool calls in invocation order. Each call starts with its status (… running, ✓ succeeded, ✗ failed, ⊘ cancelled), followed by the bold tool name and arguments. The row ends with the call’s recorded duration as soon as the call finishes (for example, `28ms` or `1.2s`). Bash calls use the recorded purpose (`displaySummary`), when available, as their argument summary. The script’s own output is folded below the list. Click the output row or press `Ctrl+O` to expand or collapse it. The `codemodePreviewLines` setting controls how many wrapped lines of source appear in the collapsed view.
 
 The `fabric_exec` tool from [pi-fabric](https://github.com/fabric-runtime/pi-fabric) gets a standalone row with the same status dot and result indentation as other tools. Fabric’s compact view shows the run title, objective and nested tool activity. Click or press `Ctrl+O` to see the full transcript, including the program and available tool previews. The program uses TypeScript or Python syntax colors and has no line-number gutter. Fabric’s `ui.toolDisplay` controls its collapsed view. Load this extension before Fabric to use VS Code Light+ and Dark+ for Fabric edit diffs and code previews as pi switches modes. An explicit `CODE_PREVIEW_THEME` or Fabric `codePreview.shikiTheme` takes precedence. When a session has no Fabric renderer available, the row uses `codemodePreviewLines` for its script and output previews.
 
@@ -181,7 +181,7 @@ Codemode scripts use pi's built-in JavaScript syntax highlighting. Each streamed
 | `themeAdaptive` | `true` | Derive diff colors, connectors and the spinner from the active pi theme. `false` uses a fixed Claude palette with light/dark variants |
 | `diffTheme` | unset | A Shiki theme for diff code, such as `github-dark`. Unset uses the pi theme's syntax colors |
 | `diffColors` | unset | Override individual diff colors |
-| `spinnerVerbColor` | `borderAccent` | Theme color of the spinner's verb |
+| `spinnerVerbColor` | `accent` | Theme color of the spinner's verb |
 | `spinnerStatusColor` | `muted` | Theme color of the spinner's status text |
 
 With `themeAdaptive` on, colors come from these pi theme tokens:

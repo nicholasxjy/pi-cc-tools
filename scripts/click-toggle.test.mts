@@ -78,11 +78,13 @@ test("a click toggles a group; the second click of a double-click does not undo 
 	const { ui } = fakeUi(false);
 	const rows = group(ui);
 	assert.ok(rows.handleMouse(click(rows, 1))?.handled, "first click handled");
-	assert.equal(rows.tools.every((tool: any) => tool.expanded === true), true, "expanded");
+	assert.equal(rows.expanded, true, "group list opened");
+	assert.equal(rows.tools.every((tool: any) => tool.expanded !== true), true, "children start compact");
 	assert.equal(rows.handleMouse(click(rows, 2)), undefined, "the double-click's second click is left to pi (word selection)");
-	assert.equal(rows.tools.every((tool: any) => tool.expanded === true), true, "still expanded");
+	assert.equal(rows.expanded, true, "still expanded");
 	assert.ok(rows.handleMouse(click(rows, 1))?.handled);
-	assert.equal(rows.tools.some((tool: any) => tool.expanded === true), false, "a later single click collapses it");
+	assert.equal(rows.expanded, false, "a later single click on header collapses it");
+	assert.equal(rows.tools.some((tool: any) => tool.expanded === true), false);
 });
 
 test("expanding by click stops the transcript from following its end; collapsing leaves it alone", () => {
@@ -117,18 +119,24 @@ test("a wrapped last line continues under blank space, not under a connector", (
 	}
 });
 
-test("a click on any line of an expanded group closes the whole group", () => {
+test("clicking a child inside an expanded group toggles that child; clicking the header closes the whole group", () => {
 	const { ui } = fakeUi(false);
 	const rows = group(ui);
 	assert.ok(rows.handleMouse(click(rows, 1))?.handled);
-	assert.ok(rows.tools.every((tool: any) => tool.expanded === true), "the sentence opens every call");
+	assert.equal(rows.expanded, true, "the sentence opens the group list");
 	const lines: string[] = rows.render(100);
 	const inner = lines.findIndex((line) => plain(line).includes("Bash"));
 	assert.ok(inner > 1, "a line inside the group, below the sentence");
 	assert.ok(rows.handleMouse({ type: "click", button: "left", x: 30, y: inner, width: 100, height: lines.length, screenY: 10 + inner, clickCount: 1 })?.handled);
-	assert.ok(rows.tools.every((tool: any) => tool.expanded !== true), "every call closed, not just the one clicked");
+	assert.equal(rows.expanded, true, "group stays open when toggling a child");
+	assert.equal(rows.tools[1].expanded, true, "clicked child expanded");
+	assert.equal(rows.tools[0].expanded, false, "sibling child stays compact");
+	// Clicking the group header closes the group and every expanded child.
 	assert.ok(rows.handleMouse(click(rows, 1))?.handled);
-	assert.ok(rows.tools.every((tool: any) => tool.expanded === true), "and the next click opens it again");
+	assert.equal(rows.expanded, false);
+	assert.ok(rows.tools.every((tool: any) => tool.expanded !== true), "every call closed");
+	assert.ok(rows.handleMouse(click(rows, 1))?.handled);
+	assert.equal(rows.expanded, true, "and the next click opens it again");
 });
 
 test("a group that is partly open closes on the next click instead of opening the rest", () => {
@@ -204,7 +212,7 @@ test("after a click that opens a row, or a scroll during the press, the view sta
 	const opened = fakeView(true);
 	dispatchMouseWithClickFixes(opened.tui, { button: 0, x: 5, y: 3 }, () => undefined);
 	dispatchMouseWithClickFixes(opened.tui, { button: 0, x: 5, y: 3, release: true }, () => rows.handleMouse(click(rows, 1)));
-	assert.ok(rows.tools.every((tool: any) => tool.expanded === true));
+	assert.equal(rows.expanded, true);
 	assert.ok(!opened.calls.includes("scrollToEnd"), opened.calls.join(", "));
 	// Something else scrolled the view while the button was down (a scrollbar drag).
 	const dragged = fakeView(true);

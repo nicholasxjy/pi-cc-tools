@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Loader } from "@earendil-works/pi-tui";
 
+import { formatCompactDuration } from "./bash-command";
 import { getUserSettingsPath } from "./settings-path";
 
 // ---------------------------------------------------------------------------
@@ -21,7 +22,7 @@ const RESET = "\x1b[0m";
 // when no theme is available or themeAdaptive=false. `applyThemeColors`
 // below re-derives them from the active pi theme each tick.
 let CLAUDE_ORANGE = "\x1b[38;2;215;119;87m";
-let STATUS_DIM = "\x1b[38;2;153;153;153m";
+let STATUS_DIM = "\x1b[38;2;142;142;146m";
 
 interface SpinnerSettings {
 	adaptive: boolean;
@@ -53,10 +54,8 @@ function readSpinnerSettings(cwd = activeSettingsCwd || process.cwd()): SpinnerS
 		return cached.value;
 	}
 	let adaptive = true;
-	// With adaptive colors on, the glyph uses pi's accent. Use borderAccent for the verb so it
-	// feels themed and lively without collapsing into the exact same Claude
-	// orange as the glyph on themes like openAntigravity-dark.
-	let verbColor = "borderAccent";
+	// Unify active execution accent across tool dots, prompt marker, and spinner verb.
+	let verbColor = "accent";
 	let statusColor = "muted";
 	const paths = [getUserSettingsPath(), join(cwd, ".pi", "settings.json")];
 	for (const p of paths) {
@@ -578,13 +577,7 @@ export function describeToolActivity(name: string, args: any): string {
 }
 
 function formatDuration(ms: number): string {
-	const totalSec = Math.floor(ms / 1000);
-	const h = Math.floor(totalSec / 3600);
-	const m = Math.floor((totalSec % 3600) / 60);
-	const s = totalSec % 60;
-	if (h > 0) return `${h}h ${m}m ${s}s`;
-	if (m > 0) return `${m}m ${s}s`;
-	return `${s}s`;
+	return formatCompactDuration(ms, { subsecond: "sec", padSeconds: true });
 }
 
 // One formatter for the process: the working line rebuilds every animation frame, and
@@ -838,10 +831,6 @@ export function easeTokenCount(shown: number, target: number, elapsedMs: number)
 	return step >= Math.abs(gap) ? target : shown + Math.sign(gap) * step;
 }
 
-/** Completion message linger */
-const TURN_COMPLETION_MS = 2_500;
-
-
 export default function (pi: ExtensionAPI) {
 	let agentStartTime = 0;
 	let turnStartTime = 0;
@@ -849,7 +838,6 @@ export default function (pi: ExtensionAPI) {
 	// What the working line shows; eases toward outputTokenCount() (see easeTokenCount).
 	let shownTokens = 0;
 	let tokenFrameTimer: ReturnType<typeof setTimeout> | null = null;
-	let completionTimer: ReturnType<typeof setTimeout> | null = null;
 	let thoughtStatusTimer: ReturnType<typeof setTimeout> | null = null;
 	let currentVerb = "";
 	// Output tokens for the whole run, like pi-polish: finished messages add their real
@@ -1043,13 +1031,6 @@ export default function (pi: ExtensionAPI) {
 		stopTokenAnimation();
 	}
 
-	function clearCompletionTimer(): void {
-		if (completionTimer) {
-			clearTimeout(completionTimer);
-			completionTimer = null;
-		}
-	}
-
 	function clearThoughtStatusTimer(): void {
 		if (thoughtStatusTimer) {
 			clearTimeout(thoughtStatusTimer);
@@ -1064,7 +1045,7 @@ export default function (pi: ExtensionAPI) {
 		if (remaining <= 0) {
 			thinkingStatus = null;
 			if (turnActive) syncWorkingMessage(true);
-			else if (!completionTimer) restoreDefaultWorkingMessage();
+			else restoreDefaultWorkingMessage();
 			return;
 		}
 		thoughtStatusTimer = setTimeout(() => {
@@ -1076,14 +1057,13 @@ export default function (pi: ExtensionAPI) {
 			}
 			thinkingStatus = null;
 			if (turnActive) syncWorkingMessage(true);
-			else if (!completionTimer) restoreDefaultWorkingMessage();
+			else restoreDefaultWorkingMessage();
 		}, remaining);
 		unrefTimer(thoughtStatusTimer);
 	}
 
 	function clearDisplay(): void {
 		stopRefreshLoop();
-		clearCompletionTimer();
 		clearThoughtStatusTimer();
 		agentStartTime = 0;
 		turnStartTime = 0;
@@ -1155,7 +1135,6 @@ export default function (pi: ExtensionAPI) {
 		beginRun(turnStartTime);
 		currentVerb = pickVerb();
 		resetStreamed();
-		clearCompletionTimer();
 		if (typeof thinkingStatus !== "number" || Date.now() - thoughtForSetAt >= THOUGHT_DISPLAY_MS) {
 			thinkingStatus = null;
 			clearThoughtStatusTimer();
@@ -1249,10 +1228,7 @@ export default function (pi: ExtensionAPI) {
 		turnActive = false;
 		activeCtx = ctx;
 		applyThemeColors(ctx.ui?.theme, ctx.cwd);
-		const turnId = activeTurnId;
-		const elapsed = Date.now() - (agentStartTime || turnStartTime);
 		stopRefreshLoop();
-		clearCompletionTimer();
 
 		if (typeof thinkingStatus === "number" && Date.now() - thoughtForSetAt >= THOUGHT_DISPLAY_MS) {
 			thinkingStatus = null;
@@ -1260,21 +1236,9 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		try {
-			if (hasWorkingUi()) {
-				const message = `${STATUS_DIM}✻ Turn took ${formatDuration(elapsed)}${RESET}`;
-				lastWorkingMessage = message;
-				try {
-					activeCtx.ui.setWorkingMessage(message);
-				} catch { /* noop */ }
-				completionTimer = setTimeout(() => {
-					completionTimer = null;
-					if (activeTurnId !== turnId) return;
-					restoreDefaultWorkingMessage();
-				}, TURN_COMPLETION_MS);
-				unrefTimer(completionTimer);
-			} else if (typeof thinkingStatus !== "number") {
-				restoreDefaultWorkingMessage();
-			}
+			// Let the assistant message's quiet `✻ Turn took Xs` line own turn timing
+			// instead of duplicating a transient working message in the status bar.
+			restoreDefaultWorkingMessage();
 		} catch {
 			// Session replacement/reload invalidated the captured context.
 			return;
@@ -1287,10 +1251,6 @@ export default function (pi: ExtensionAPI) {
 		turnActive = false;
 		agentStartTime = 0;
 		runningTools.clear();
-		// Preserve the just-finished "Turn took …" line. Pi emits agent_end
-		// immediately after the final turn, so clearing here made the completion
-		// status disappear before users could see it.
-		if (completionTimer) return;
 		clearDisplay();
 	});
 

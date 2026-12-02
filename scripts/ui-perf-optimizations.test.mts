@@ -476,7 +476,7 @@ test("effective-scope commands update project overrides and stay consistent on s
 
 		await ccSpinner.handler("reset", cmdCtx);
 		await ccSpinner.handler("preview", cmdCtx);
-		assert.match(notes.at(-1)!, /Current: verb=borderAccent, status=muted/);
+		assert.match(notes.at(-1)!, /Current: verb=accent, status=muted/);
 
 		await ccTools.handler("thinking live", cmdCtx);
 		await ccTools.handler("thinking status", cmdCtx);
