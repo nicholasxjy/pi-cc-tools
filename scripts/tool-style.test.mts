@@ -21,7 +21,7 @@ const cwd = mkdtempSync(join(tmpdir(), "tool-style-cwd-"));
 const previousCwd = process.cwd();
 process.chdir(cwd);
 
-const { ToolExecutionComponent, UserMessageComponent, CustomMessageComponent } = await import("@earendil-works/pi-coding-agent");
+const { ToolExecutionComponent, UserMessageComponent, CustomMessageComponent, createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
 const { Container } = await import("@earendil-works/pi-tui");
 const themes = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
 themes.initTheme("dark", false);
@@ -135,20 +135,37 @@ test("the Powerline editor uses one prompt prefix and keeps the shell marker", a
 test("a bash command that only edits a file is drawn as an edit with its diff", async () => {
 	writeFileSync(join(cwd, "stats.py"), "def mean(values):\n    return 0\n");
 	const command = "sed -i.bak 's/return 0/return 1/' stats.py";
-	const result = await tools.get("bash").execute("bash-sed", { command }, undefined, undefined);
+	const stockBash = createBashToolDefinition(cwd);
+	const hookCtx = { cwd, hasUI: false };
+	for (const handler of handlers.get("tool_call") ?? []) {
+		await handler({ type: "tool_call", toolCallId: "bash-sed", toolName: "bash", input: { command } }, hookCtx);
+	}
+	const result: any = await stockBash.execute("bash-sed", { command }, undefined, undefined, hookCtx as any);
+	for (const handler of handlers.get("tool_result") ?? []) {
+		const mod: any = await handler({
+			type: "tool_result",
+			toolCallId: "bash-sed",
+			toolName: "bash",
+			input: { command },
+			content: result.content,
+			details: result.details,
+			isError: false,
+		}, hookCtx);
+		if (mod?.details !== undefined) result.details = mod.details;
+	}
 	assert.equal(readFileSync(join(cwd, "stats.py"), "utf8"), "def mean(values):\n    return 1\n", "the command ran unchanged");
 	const [edit] = result.details.fileEdits;
 	assert.equal(edit.path, "stats.py");
 	assert.equal(edit.diff.added, 1);
 	assert.equal(edit.diff.removed, 1);
-	const row = new ToolExecutionComponent("bash", "bash-sed", { command }, { showImages: false }, tools.get("bash"), ui, cwd) as any;
+	const row = new ToolExecutionComponent("bash", "bash-sed", { command }, { showImages: false }, undefined, ui, cwd) as any;
 	row.setArgsComplete();
 	row.updateResult(result, false);
 	const lines = await settle(row);
 	assert.match(lines[0], /^ ● Edit \(sed\) stats\.py/);
 	assert.ok(lines.some((line) => /return 1/.test(line)), "shows the changed line");
 	// A successful edit that prints "exit code: 1" is still drawn as an edit.
-	const mentions = new ToolExecutionComponent("bash", "bash-sed-2", { command }, { showImages: false }, tools.get("bash"), ui, cwd) as any;
+	const mentions = new ToolExecutionComponent("bash", "bash-sed-2", { command }, { showImages: false }, undefined, ui, cwd) as any;
 	mentions.setArgsComplete();
 	mentions.updateResult({ ...result, content: [{ type: "text", text: "exit code: 1" }] }, false);
 	assert.match((await settle(mentions))[0], /^ ● Edit \(sed\) stats\.py/);

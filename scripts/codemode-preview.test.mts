@@ -380,7 +380,7 @@ test("live and replayed Codemode rows show icon-first bold names and fold only t
 	}
 });
 
-test("nested Bash uses one summary row in live and replayed Codemode calls", () => {
+test("nested Bash uses one summary row with displaySummary or command fallback in live and replayed Codemode calls", () => {
 	settings();
 	const command = 'printf "%s\\n" "two  words"\npwd';
 	const args = JSON.stringify({ displaySummary: "Check the directory", command, timeout: 10 });
@@ -396,12 +396,29 @@ test("nested Bash uses one summary row in live and replayed Codemode calls", () 
 			assert.equal(lines[next - 1], partial ? "… bash Check the directory" : "✓ bash Check the directory · 18ms");
 		}
 	}
+
+	// Without displaySummary, nested Bash falls back to the parsed command headline instead of dropping it.
+	component.updateResult(result("", false, {
+		calls: [{ name: "bash", status: "ok", durationMs: 18, args: JSON.stringify({ command: "git status" }) }],
+	}));
+	assert.ok(visible(component).includes("✓ bash git status · 18ms"));
+
+	component.updateResult(result("", false, {
+		calls: [{ name: "bash", status: "ok", args: JSON.stringify({ command: "cd /tmp\nnpm test" }) }],
+	}));
+	assert.ok(visible(component).includes("✓ bash npm test · 2 lines"));
+
+	// Clipped 200-char JSON still preserves the command preview.
 	const clipped = JSON.stringify({ command: 'printf "' + "x".repeat(240) }).slice(0, 197) + "...";
 	component.updateResult(result("", false, { calls: [{ name: "bash", status: "ok", args: clipped }] }));
 	component.setExpanded(true);
 	const lines = visible(component, 280);
-	assert.ok(lines.includes("✓ bash"));
-	assert.ok(!lines.some((line) => line.includes("printf")));
+	assert.ok(!lines.includes("✓ bash"), "clipped bash command should not collapse to bare '✓ bash'");
+	assert.ok(lines.some((line) => /✓ bash printf "x+/.test(line)));
+
+	// Plain object args also resolve their command.
+	component.updateResult(result("", false, { calls: [{ name: "bash", status: "ok", args: { command: "pwd" } }] }));
+	assert.ok(visible(component).includes("✓ bash pwd"));
 });
 
 test("zero source lines keep all nested calls visible and history errors are status-only", () => {

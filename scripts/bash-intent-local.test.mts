@@ -54,7 +54,13 @@ const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown
 	getAllTools: () => [...tools.values()],
 } as any);
 const intent = await import("../extensions/bash-intent.ts");
-const { ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
+const { ToolExecutionComponent, createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
+const stockBash = createBashToolDefinition(cwd);
+const fireBashStart = async (toolCallId: string, args: unknown) => {
+	for (const handler of handlers.get("tool_execution_start") ?? []) {
+		await handler({ type: "tool_execution_start", toolCallId, toolName: "bash", args }, { hasUI: false, cwd });
+	}
+};
 const themes = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
 themes.initTheme("dark", false);
 const plain = (text: string) => text.replace(/\x1b\[[0-9;]*m|\x1b\][^\x07]*\x07/g, "").replace(/[\uE000\uE001]/g, "");
@@ -107,10 +113,8 @@ test("labels lose quotes, control codes and a final period, and stay short", () 
 	assert.equal(intent.cleanIntentLabel(42), "");
 });
 
-test("local mode leaves the bash tool exactly as stock", () => {
-	const bash = tools.get("bash");
-	assert.equal(bash.parameters.properties.displaySummary, undefined, "no extra argument for the model");
-	assert.doesNotMatch(JSON.stringify(bash.promptGuidelines ?? []), /displaySummary/, "no extra instruction for the model");
+test("local mode leaves the bash tool unregistered and untouched", () => {
+	assert.equal(tools.get("bash"), undefined, "extension does not register bash");
 });
 
 test("a command that runs gets a label from the helper; the model's arguments are untouched", async () => {
@@ -119,7 +123,8 @@ test("a command that runs gets a label from the helper; the model's arguments ar
 	const row = bashRow(params.command, redraws);
 	row.markExecutionStarted();
 	assert.equal(header(row), "● Bash echo hi", "the command shows until the label arrives");
-	const result = await tools.get("bash").execute("call-1", params, undefined, undefined);
+	await fireBashStart("call-1", params);
+	const result = await stockBash.execute("call-1", params, undefined, undefined, undefined as any);
 	assert.equal(result.content[0].text.trim(), "hi", "the command ran normally");
 	assert.deepEqual(params, { command: "echo hi" }, "arguments not modified");
 	assert.ok(await until(() => redraws.count > 0), "the row is redrawn when the label arrives");
@@ -129,7 +134,7 @@ test("a command that runs gets a label from the helper; the model's arguments ar
 });
 
 test("labels are cached: the same command again, and rows that are only redrawn, ask for nothing", async () => {
-	await tools.get("bash").execute("call-2", { command: "echo hi" }, undefined, undefined);
+	await fireBashStart("call-2", { command: "echo hi" });
 	const resumed = bashRow("npm test", { count: 0 });
 	resumed.updateResult({ content: [{ type: "text", text: "ok" }], isError: false }, false);
 	assert.ok(header(resumed).startsWith("● Bash npm test"), `a redrawn row with no label keeps its command: ${header(resumed)}`);
@@ -146,7 +151,7 @@ test("control codes in a label never reach the terminal", async () => {
 	const row = bashRow("npm test", redraws);
 	row.markExecutionStarted();
 	header(row);
-	await tools.get("bash").execute("call-3", { command: "npm test" }, undefined, undefined).catch(() => undefined);
+	await fireBashStart("call-3", { command: "npm test" });
 	assert.ok(await until(() => redraws.count > 0));
 	const line = row.render(100).find((l: string) => plain(l).includes("Bash")) ?? "";
 	assert.match(plain(line), /Bash Run the test suite/);

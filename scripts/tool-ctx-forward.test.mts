@@ -53,7 +53,7 @@ const paramsFor: Record<string, unknown> = {
 	edit: { path: "x.txt", oldText: "a", newText: "b" },
 };
 
-for (const name of ["read", "bash", "grep", "find", "ls", "write", "edit"]) {
+for (const name of ["read", "grep", "find", "ls", "write", "edit"]) {
 	test(`${name} override forwards ctx to Pi's built-in tool`, async () => {
 		const tool = tools.get(name);
 		assert.ok(tool, `${name} override registered`);
@@ -65,7 +65,12 @@ for (const name of ["read", "bash", "grep", "find", "ls", "write", "edit"]) {
 	});
 }
 
-for (const name of ["read", "bash"]) {
+test("bash is not registered or overridden by the extension", () => {
+	assert.equal(tools.get("bash"), undefined);
+	assert.equal(received.has("bash"), false);
+});
+
+for (const name of ["read"]) {
 	test(`${name} override registers the built-in output schema`, () => {
 		assert.ok(outputSchemas.has(name));
 		assert.equal(tools.get(name).outputSchema, outputSchemas.get(name));

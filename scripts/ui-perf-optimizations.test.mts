@@ -53,7 +53,7 @@ writeProjectSettings({
 	liveToolPreview: false,
 });
 
-const { AssistantMessageComponent, ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");
+const { AssistantMessageComponent, ToolExecutionComponent, createBashToolDefinition } = await import("@earendil-works/pi-coding-agent");
 const { Container, Markdown, visibleWidth } = await import("@earendil-works/pi-tui");
 const themes = await import("../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");
 themes.initTheme("dark", false);
@@ -400,8 +400,24 @@ test("write, edit, and bash resolve relative paths consistently with ctx.cwd", a
 		assert.equal(readFileSync(sessFile, "utf8"), "sess line 1\nsess edited\n", "ctx.cwd file edited");
 		assert.deepEqual(eRes.details?.preview, [{ oldLine: 2, newLine: 2 }]);
 
-		const bashTool = tools.get("bash");
-		const bRes = await bashTool.execute("b-cwd-1", { command: 'echo "sess from bash" > shared.txt' }, undefined, undefined, sessionCtx);
+		assert.equal(tools.get("bash"), undefined, "bash is not registered by the extension");
+		const command = 'echo "sess from bash" > shared.txt';
+		for (const handler of handlers.get("tool_call") ?? []) {
+			await handler({ type: "tool_call", toolCallId: "b-cwd-1", toolName: "bash", input: { command } }, sessionCtx);
+		}
+		const bRes: any = await createBashToolDefinition(sessionCwd).execute("b-cwd-1", { command }, undefined, undefined, sessionCtx as any);
+		for (const handler of handlers.get("tool_result") ?? []) {
+			const mod: any = await handler({
+				type: "tool_result",
+				toolCallId: "b-cwd-1",
+				toolName: "bash",
+				input: { command },
+				content: bRes.content,
+				details: bRes.details,
+				isError: false,
+			}, sessionCtx);
+			if (mod?.details !== undefined) bRes.details = mod.details;
+		}
 		assert.equal(readFileSync(origFile, "utf8"), "orig line 1\norig line 2\n", "registration cwd file untouched by bash");
 		assert.equal(readFileSync(sessFile, "utf8"), "sess from bash\n", "bash executed in ctx.cwd");
 		assert.equal(bRes.details?.fileEdits?.[0]?.created, false, "bash file edit snapshot used ctx.cwd existing file");

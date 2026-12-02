@@ -49,10 +49,10 @@ A labelled Bash row shows its purpose in the heading and the command on the line
 
 `/cc-tools intent` picks where labels come from:
 
-- `model` (default since 1.0.112): the model writes the label as an extra argument of each bash call. This adds a field to the bash tool and a line to the model's instructions. There is no extra request; the label costs a few output tokens on each call. Set `"bashIntent": "off"` (or run `/cc-tools intent off`) to go back to plain commands.
+- `model` (default since 1.0.112): renders a `displaySummary` purpose field when present on a bash call, without registering or modifying the `bash` tool. Set `"bashIntent": "off"` (or run `/cc-tools intent off`) to always show plain commands.
 - `local`: Apple's on-device model writes the label on your Mac, so nothing the model sees changes. It needs macOS 26 or newer on Apple silicon with Apple Intelligence turned on, and the Xcode command line tools for a one-time build of a small helper. The row shows the command until the label arrives, about 0.3 to 0.6 seconds after the command starts. Labels are cached, so a resumed session shows them without asking again.
 
-The choice applies on the next start or after `/reload`, because the model mode changes the bash tool itself. Collapsed groups show only the sentence summary; expand a group to see each command's label.
+The choice applies on the next start or after `/reload`. Collapsed groups show only the sentence summary; expand a group to see each command's label.
 
 ## Thinking
 
@@ -135,7 +135,7 @@ Settings are read from `.pi/settings.json` in the project and from the agent set
 
 The screenshots on this page use `"toolBackground": "transparent"`.
 
-Codemode uses the standard `● Codemode` heading (`running`, `completed`, or `failed`), bold title, theme color, and `toolBackground` framing like other tools. The script appears first, followed by its tool calls in invocation order. Each call starts with its status (… running, ✓ succeeded, ✗ failed, ⊘ cancelled), followed by the bold tool name and arguments. The row ends with the call’s recorded duration as soon as the call finishes (for example, `28ms` or `1.2s`). Bash calls use the recorded purpose (`displaySummary`), when available, as their argument summary. The script’s own output is folded below the list. Click the output row or press `Ctrl+O` to expand or collapse it. The `codemodePreviewLines` setting controls how many wrapped lines of source appear in the collapsed view.
+Codemode uses the standard `● Codemode` heading (`running`, `completed`, or `failed`), bold title, theme color, and `toolBackground` framing like other tools. The script appears first, followed by its tool calls in invocation order. Each call starts with its status (… running, ✓ succeeded, ✗ failed, ⊘ cancelled), followed by the bold tool name and arguments. The row ends with the call’s recorded duration as soon as the call finishes (for example, `28ms` or `1.2s`). Bash calls use the recorded purpose (`displaySummary`), when available, or fall back to the command headline as their argument summary. The script’s own output is folded below the list. Click the output row or press `Ctrl+O` to expand or collapse it. The `codemodePreviewLines` setting controls how many wrapped lines of source appear in the collapsed view.
 
 The `fabric_exec` tool from [pi-fabric](https://github.com/fabric-runtime/pi-fabric) gets a standalone row with the same status dot and result indentation as other tools. Fabric’s compact view shows the run title, objective and nested tool activity. Click or press `Ctrl+O` to see the full transcript, including the program and available tool previews. The program uses TypeScript or Python syntax colors and has no line-number gutter. Fabric’s `ui.toolDisplay` controls its collapsed view. Load this extension before Fabric to use VS Code Light+ and Dark+ for Fabric edit diffs and code previews as pi switches modes. An explicit `CODE_PREVIEW_THEME` or Fabric `codePreview.shikiTheme` takes precedence. When a session has no Fabric renderer available, the row uses `codemodePreviewLines` for its script and output previews.
 
@@ -165,7 +165,7 @@ Codemode scripts use pi's built-in JavaScript syntax highlighting. Each streamed
 
 | Setting | Default | Description |
 | --- | --- | --- |
-| `bashIntent` | `model` (since 1.0.112) | Labels on bash rows in place of the command. `model` (the model writes them; changes the bash tool and its instructions), `local` (Apple's on-device model writes them on this Mac), or `off` for plain commands as before 1.0.112. `true` means `model`. Applies on the next start or `/reload` |
+| `bashIntent` | `model` (since 1.0.112) | Labels on bash rows in place of the command. `model` (renders `displaySummary` when provided; does not alter the bash tool), `local` (Apple's on-device model writes them on this Mac), or `off` for plain commands as before 1.0.112. `true` means `model`. Applies on the next start or `/reload` |
 | `bashCollapsedLines` | `10` | Output lines shown for a collapsed bash row |
 | `bashCommandPreviewLines` | `0` | Lines of a multi-line Bash command to preview. At `0`, rows with a purpose or file target show one command line. `Ctrl+O` expands the source |
 | `liveToolPreview` | `false` | Show the latest output lines under a running tool |

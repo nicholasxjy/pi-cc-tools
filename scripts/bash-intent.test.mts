@@ -43,16 +43,24 @@ test.after(() => {
 	rmSync(cwd, { recursive: true, force: true });
 });
 
-test("bash accepts optional user-facing intent without changing command execution", async () => {
-	const bash = tools.get("bash");
-	assert.ok(bash.parameters.properties.displaySummary, "bash exposes displaySummary");
-	assert.ok(!bash.parameters.required?.includes("displaySummary"), "displaySummary remains optional");
-	assert.match((bash.promptGuidelines ?? []).join("\n"), /displaySummary/);
+test("extension does not register or modify the bash tool while rendering displaySummary on bash rows", () => {
+	assert.equal(tools.get("bash"), undefined, "bash tool is not registered by the extension");
 
-	const params = { command: "printf intent-safe", displaySummary: "Check shell output" };
-	const result = await bash.execute("bash-intent", params, undefined, undefined);
-	assert.equal(result.content[0].text, "intent-safe");
-	assert.equal(params.displaySummary, "Check shell output", "execution does not mutate model arguments");
+	const row = new ToolExecutionComponent(
+		"bash",
+		"bash-intent-no-def",
+		{ command: "printf intent-safe", displaySummary: "Check shell output" },
+		{ showImages: false },
+		undefined,
+		ui,
+		cwd,
+	) as any;
+	row.setArgsComplete();
+	row.updateResult({ content: [{ type: "text", text: "intent-safe" }], details: undefined, isError: false }, false);
+	const rendered = row.render(100).map(plain).join("\n");
+	assert.match(rendered, /● Bash Check shell output/);
+	assert.match(rendered, /├ printf intent-safe/);
+	assert.match(rendered, /└ Done \(1 lines\)/);
 });
 
 
@@ -104,41 +112,54 @@ test("bash rows preserve visible words while removing terminal controls and norm
 });
 
 
-test("by default bash gains displaySummary and guidance; an explicit off keeps the stock schema", () => {
-	const runWith = (settings: object) => {
-		const agentDir = mkdtempSync(join(tmpdir(), "bash-intent-default-"));
-		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
+test("across default, true, local, and off settings, bash stays unregistered and respects displaySummary rendering", () => {
+	const loadWith = (settings: object) => {
+		const subAgentDir = mkdtempSync(join(tmpdir(), "bash-intent-default-"));
+		writeFileSync(join(subAgentDir, "settings.json"), JSON.stringify(settings));
 		try {
 			const output = execFileSync(process.execPath, [
 				"--experimental-strip-types",
 				"--input-type=module",
 				"-e",
-				`import { register } from "node:module";
-import "./scripts/ts-resolve-loader.mjs";
-register("./scripts/ts-resolve-loader.mjs", import.meta.url);
-const tools = new Map();
-const pi = { registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerShortcut() {}, on() {}, getThinkingLevel: () => "off", getAllTools: () => [...tools.values()] };
-(await import("./extensions/index.ts")).default(pi);
-const bash = tools.get("bash");
-console.log(JSON.stringify({ hasDisplaySummary: !!bash.parameters.properties.displaySummary, promptGuidelines: bash.promptGuidelines }));`,
+				[
+					'import { register } from "node:module";',
+					'import { stripVTControlCharacters } from "node:util";',
+					'import "./scripts/ts-resolve-loader.mjs";',
+					'register("./scripts/ts-resolve-loader.mjs", import.meta.url);',
+					'const tools = new Map();',
+					'const pi = { registerTool: (tool) => tools.set(tool.name, tool), registerCommand() {}, registerShortcut() {}, on() {}, getThinkingLevel: () => "off", getAllTools: () => [...tools.values()] };',
+					'(await import("./extensions/index.ts")).default(pi);',
+					'const { ToolExecutionComponent } = await import("@earendil-works/pi-coding-agent");',
+					'const themes = await import("./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js");',
+					'themes.initTheme("dark", false);',
+					'const row = new ToolExecutionComponent("bash", "probe", { command: "npm test", displaySummary: "Run tests" }, { showImages: false }, undefined, { requestRender() {} }, process.cwd());',
+					'row.setArgsComplete();',
+					'const lines = row.render(100).map((l) => stripVTControlCharacters(l));',
+					'console.log(JSON.stringify({ hasBashTool: tools.has("bash"), lines }));',
+				].join("\n"),
 			], {
 				cwd: previousCwd,
-				env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+				env: { ...process.env, PI_CODING_AGENT_DIR: subAgentDir },
 				encoding: "utf8",
 			});
-			return JSON.parse(output.trim().split("\n").at(-1) ?? "{}");
+			const parsed = JSON.parse(output.trim().split("\n").at(-1) ?? "{}");
+			return { hasBashTool: parsed.hasBashTool, rendered: (parsed.lines ?? []).join("\n") };
 		} finally {
-			rmSync(agentDir, { recursive: true, force: true });
+			rmSync(subAgentDir, { recursive: true, force: true });
 		}
 	};
-	// Default (unset): labels on, model mode.
-	const on = runWith({});
-	assert.equal(on.hasDisplaySummary, true);
-	assert.ok(on.promptGuidelines?.join("\n").includes("displaySummary"));
-	// Explicit off: exactly the stock schema and guidance from before 1.0.112.
-	const off = runWith({ bashIntent: "off" });
-	assert.equal(off.hasDisplaySummary, false);
-	assert.ok(!off.promptGuidelines?.join("\n").includes("displaySummary"));
+
+	for (const settings of [{}, { bashIntent: true }, { bashIntent: "local" }]) {
+		const loaded = loadWith(settings);
+		assert.equal(loaded.hasBashTool, false, `no bash tool registered for ${JSON.stringify(settings)}`);
+	}
+	const modelLoaded = loadWith({});
+	assert.match(modelLoaded.rendered, /Bash Run tests/);
+
+	const offLoaded = loadWith({ bashIntent: "off" });
+	assert.equal(offLoaded.hasBashTool, false);
+	assert.match(offLoaded.rendered, /Bash npm test/);
+	assert.doesNotMatch(offLoaded.rendered, /Run tests/);
 });
 
 

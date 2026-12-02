@@ -33,7 +33,6 @@ import {
 	keyHint,
 	keyText,
 	rawKeyHint,
-	createBashToolDefinition,
 	createEditToolDefinition,
 	createFindTool,
 	createGrepTool,
@@ -193,8 +192,8 @@ interface SettingsFile {
 	groupToolCalls?: boolean;
 	bashOutputMode?: "opencode" | "summary" | "preview";
 	/**
-	 * Short purpose labels on bash rows. `model` (default): the model writes them as an
-	 * extra bash argument (changes the bash tool and the model's instructions; `true` means this);
+	 * Short purpose labels on bash rows. `model` (default): renders a `displaySummary`
+	 * field when provided by the caller without modifying the bash tool;
 	 * `local`: Apple's on-device model writes them on this Mac, without changing anything the model
 	 * sees; `off`: plain commands. Applied when the extension loads (pi start or /reload).
 	 */
@@ -4766,17 +4765,28 @@ function patchToolExecutionRenderers(): void {
 	if (proto[TOOL_EXECUTION_PATCH_FLAG]) return;
 
 	const originalHasRendererDefinition = proto.hasRendererDefinition;
+	const originalGetRenderShell = proto.getRenderShell;
 	const originalGetCallRenderer = proto.getCallRenderer;
 	const originalGetResultRenderer = proto.getResultRenderer;
 
 	if (typeof originalHasRendererDefinition === "function") {
 		proto.hasRendererDefinition = function patchedHasRendererDefinition() {
-			return originalHasRendererDefinition.call(this) || shouldUseGenericToolRenderer(this?.toolName);
+			return originalHasRendererDefinition.call(this) || this?.toolName === "bash" || shouldUseGenericToolRenderer(this?.toolName);
+		};
+	}
+
+	if (typeof originalGetRenderShell === "function") {
+		proto.getRenderShell = function patchedGetRenderShell() {
+			if (this?.toolName === "bash") return "default";
+			return originalGetRenderShell.call(this);
 		};
 	}
 
 	proto.getCallRenderer = function patchedGetCallRenderer() {
 		const toolName = typeof this?.toolName === "string" ? this.toolName : "";
+		if (toolName === "bash") {
+			return (args: any, theme: Theme, ctx: any) => renderBashCall(args, theme, ctx);
+		}
 		if (toolName === "apply_patch") {
 			return (args: any, theme: Theme, ctx: any) =>
 				renderApplyPatchCall(args, theme, ctx, (path: string) => shortPath(ctx.cwd ?? process.cwd(), path));
@@ -4812,7 +4822,9 @@ function patchToolExecutionRenderers(): void {
 		const toolName = typeof this?.toolName === "string" ? this.toolName : "";
 		const fabricResult = toolName === "fabric_exec" && originalGetResultRenderer?.call(this);
 		let renderer: any;
-		if (toolName === "apply_patch") {
+		if (toolName === "bash") {
+			renderer = (result: any, options: any, theme: Theme, ctx: any) => renderBashResult(result, options, theme, ctx);
+		} else if (toolName === "apply_patch") {
 			renderer = (result: any, options: any, theme: Theme, ctx: any) =>
 				renderApplyPatchResult({ content: result.content, details: result.details }, options.isPartial, theme, ctx);
 		} else if (fabricResult) {
@@ -8519,7 +8531,7 @@ function renderCodeCall(source: string, theme: Theme, ctx: any, language: string
 	return component;
 }
 
-type CodemodeCall = { name: string; args?: string; status: "ok" | "running" | "error" | "cancelled"; durationMs?: number };
+type CodemodeCall = { name: string; args?: unknown; status: "ok" | "running" | "error" | "cancelled"; durationMs?: number };
 const codemodeCallStatus = {
 	ok: ["success", "✓"],
 	running: ["warning", "…"],
@@ -8527,15 +8539,66 @@ const codemodeCallStatus = {
 	cancelled: ["muted", "⊘"],
 } as const;
 
-function codemodeBashSummary(raw: string): string {
-	if (!raw.startsWith("{")) return codemodeDisplayText(raw);
+function decodePartialJsonString(raw: string): string {
+	// Strip a dangling escape or incomplete \uXXXX at the truncation boundary before decoding.
+	const trimmed = raw.replace(/\\(?:u[0-9a-fA-F]{0,3})?$/, "");
 	try {
-		// Pi can truncate the argument preview before the closing brace.
-		const args = raw.endsWith("...") ? parsePartialJson(raw) : JSON.parse(raw);
-		return cleanIntentLabel(args?.displaySummary);
+		return JSON.parse(`"${trimmed}"`);
 	} catch {
-		return "";
+		return trimmed
+			.replace(/\\n/g, "\n")
+			.replace(/\\r/g, "\r")
+			.replace(/\\t/g, "\t")
+			.replace(/\\([\\/"'])/g, "$1");
 	}
+}
+
+function parseCodemodeJsonObject(raw: string): Record<string, unknown> | undefined {
+	const candidates = raw.endsWith("...") ? [raw, raw.slice(0, -3)] : [raw];
+	for (const candidate of candidates) {
+		try {
+			const parsed = candidate === raw && !raw.endsWith("...") ? JSON.parse(candidate) : parsePartialJson(candidate);
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				return parsed as Record<string, unknown>;
+			}
+		} catch { /* try next fallback */ }
+	}
+	return undefined;
+}
+
+function formatCodemodeBashArgsObject(args: Record<string, unknown>): string {
+	const label = cleanIntentLabel(args.displaySummary);
+	if (label) return label;
+	if (typeof args.command === "string") {
+		const cleaned = codemodeDisplayText(args.command).trim();
+		if (cleaned) return cachedBashPresentation(cleaned).headline;
+	}
+	return "";
+}
+
+function codemodeBashSummary(raw: unknown): string {
+	if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+		return formatCodemodeBashArgsObject(raw as Record<string, unknown>);
+	}
+	if (typeof raw !== "string") return "";
+	const trimmed = raw.trimStart();
+	if (!trimmed) return "";
+	if (!trimmed.startsWith("{")) return codemodeDisplayText(raw);
+
+	const parsed = parseCodemodeJsonObject(trimmed);
+	if (parsed) return formatCodemodeBashArgsObject(parsed);
+
+	const summaryMatch = /"displaySummary"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/.exec(trimmed);
+	if (summaryMatch) {
+		const label = cleanIntentLabel(decodePartialJsonString(summaryMatch[1]));
+		if (label) return label;
+	}
+	const commandMatch = /"command"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)/.exec(trimmed);
+	if (commandMatch) {
+		const cleaned = codemodeDisplayText(decodePartialJsonString(commandMatch[1])).trim();
+		if (cleaned) return cachedBashPresentation(cleaned).headline;
+	}
+	return codemodeDisplayText(raw);
 }
 
 function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded: boolean, theme: Theme): void {
@@ -8543,7 +8606,7 @@ function addCodemodeCalls(component: Container, calls: CodemodeCall[], expanded:
 		if (!call || typeof call.name !== "string") continue;
 		const [color, icon] = codemodeCallStatus[call.status] ?? ["muted", "?"];
 		const raw = typeof call.args === "string" ? call.args : "";
-		const args = call.name === "bash" ? codemodeBashSummary(raw) : codemodeDisplayText(raw);
+		const args = call.name === "bash" ? codemodeBashSummary(call.args) : codemodeDisplayText(raw);
 		const name = theme.fg("toolTitle", theme.bold(codemodeDisplayText(call.name)));
 		const summary = args ? ` ${theme.fg("muted", expanded ? args : summarizeText(args, 80))}` : "";
 		let line = `${theme.fg(color, icon)} ${name}${summary}`;
@@ -9669,6 +9732,140 @@ function renderBashFileEditResult(edit: BashFileEdit, records: BashFileEditRecor
 	return makeResponsiveDiffText(ctx, ctx.lastComponent, withFinalBranchBlock(blocks.join("\n"), theme, false, records.length === 1));
 }
 
+let activeBashIntentMode: BashIntentMode = "model";
+const BASH_FILE_EDIT_SNAPSHOTS = new Map<string, { cwd: string; fileEdit: BashFileEdit; before: Map<string, string | null | undefined> }>();
+
+/** The label for a bash row, from `displaySummary` or the local model's cache, or "". */
+function bashIntentLabel(args: any, ctx: any): string {
+	if (activeBashIntentMode === "model") return cleanIntentLabel(args?.displaySummary);
+	if (activeBashIntentMode !== "local") return "";
+	const command = typeof args?.command === "string" ? args.command : "";
+	if (!command) return "";
+	// Never hash/cache partial command prefixes while tool arguments are still streaming.
+	const settled = ctx?.argsComplete === true || ctx?.executionStarted === true || ctx?.state?._bashResultSeen === true;
+	if (!settled) return "";
+	const label = localIntentFor(command);
+	if (label) return label;
+	if (ctx?.executionStarted === true) {
+		// Keep the callback stable so repeated redraws share one watcher.
+		const state = ctx.state;
+		const redraw: () => void = state ? (state._localIntentRedraw ??= () => safeInvalidate(ctx)) : () => safeInvalidate(ctx);
+		watchLocalIntent(command, redraw);
+	}
+	return "";
+}
+
+function renderBashCall(args: any, theme: Theme, ctx: any): Text {
+	syncToolCallStatus(ctx);
+	syncBashDuration(ctx);
+	const rewrite = ensureRtkRewriteForContext(ctx, args);
+	const command = typeof args?.command === "string" ? args.command : "";
+	// While arguments stream every delta is a new command string. Cache only settled ones.
+	const settled = ctx.argsComplete === true || ctx.executionStarted === true;
+	const presentation = settled ? cachedBashPresentation(command) : buildBashCommandPresentation(command);
+	const fileEdit = settled ? cachedBashFileEdit(command) : undefined;
+	const rowCwd = ctx.cwd ?? process.cwd();
+	if (fileEdit) {
+		const label = bashIntentLabel(args, ctx);
+		const commandBlock = renderBashCommandBlock(presentation, ctx.expanded === true, theme, false, Boolean(label));
+		const trailing = bashHeaderTrailing(ctx, theme);
+		const header = bashFileEditHeader(fileEdit, ctx.state?._bashFileEdits, theme, rowCwd, (path) => shortPath(rowCwd, path), toolStatusDot(ctx, theme), "");
+		const withIntent = `${header}${label ? theme.fg("text", ` — ${label}`) : ""}${trailing}`;
+		return makeText(ctx.lastComponent, commandBlock ? `${withIntent}\n${commandBlock}` : withIntent);
+	}
+	const summary = stableCallSummary(ctx, "_bashHeadline", () => presentation.headline);
+	const rtkBadge = rewrite ? theme.fg("muted", " (RTK)") : "";
+	const status = ctx?.state?._toolStatus;
+	const label = bashIntentLabel(args, ctx);
+	const showCommand = label || ctx.expanded === true || (ctx.argsComplete === true && (status === "pending" || status === "error"));
+	const commandBlock = command && showCommand ? renderBashCommandBlock(presentation, ctx.expanded === true, theme, !label, Boolean(label)) : "";
+	const headerSummary = label || (ctx.expanded === true && commandBlock ? describeBashSource(presentation) : summary);
+	const header = toolHeader(
+		"Bash",
+		`${headerSummary}${rtkBadge}`,
+		theme,
+		toolStatusDot(ctx, theme),
+		bashHeaderTrailing(ctx, theme),
+		// A label is a description, not the command: plain text, like the group sentences.
+		label ? "text" : "accent",
+	).replace(WRAP_MARK, CLIP_MARK);
+	return makeText(ctx.lastComponent, commandBlock ? `${header}\n${commandBlock}` : header);
+}
+
+function renderBashResult(result: any, { expanded, isPartial }: { expanded: boolean; isPartial: boolean }, theme: Theme, ctx: any): Text {
+	syncBashDuration(ctx, isPartial);
+	if (!isPartial && ctx.state && !ctx.state._bashResultSeen) {
+		ctx.state._bashResultSeen = true;
+		if (activeBashIntentMode === "local" && ctx.argsComplete !== true && ctx.executionStarted !== true) {
+			const cmd = typeof ctx.args?.command === "string" ? ctx.args.command : "";
+			if (cmd && localIntentFor(cmd)) {
+				unrefTimer(setTimeout(() => safeInvalidate(ctx), 0));
+			}
+		}
+	}
+	const details = result?.details as BashToolDetails | undefined;
+	const rewrite = ensureRtkRewriteForContext(ctx, ctx.args);
+	const output = result?.content?.[0]?.type === "text" ? result.content[0].text : "";
+	const fileEdit = !isPartial && !ctx.isError ? cachedBashFileEdit(typeof ctx.args?.command === "string" ? ctx.args.command : "") : undefined;
+	if (fileEdit) {
+		const records = Array.isArray((details as any)?.fileEdits) ? (details as any).fileEdits as BashFileEditRecord[] : undefined;
+		if (ctx.state && ctx.state._bashFileEdits !== records) {
+			ctx.state._bashFileEdits = records;
+			// The header says Create or Write from these; draw it again (not from inside this render).
+			unrefTimer(setTimeout(() => safeInvalidate(ctx), 0));
+		}
+		const rowCwd = ctx.cwd ?? process.cwd();
+		const body = renderBashFileEditResult(fileEdit, records, theme, ctx, (path) => shortPath(rowCwd, path));
+		if (body) {
+			clearBlinkTimer(ctx);
+			setToolStatus(ctx, "success");
+			return body;
+		}
+	}
+	if (isPartial) {
+		const preview = collectLiveToolLines(result, expanded, ctx);
+		const running = runningPreviewBlock(result, "", expanded, theme, ctx, {
+			lines: preview.lines,
+			totalLineCount: preview.total,
+			styleLine: (line) => theme.fg("dim", line),
+			tail: true,
+		});
+		const withRewrite = expanded && rewrite
+			? [running, withBranch(formatRtkRewriteDetails(rewrite, theme), theme)].filter(Boolean).join("\n")
+			: running;
+		return makeText(ctx.lastComponent, withRewrite);
+	}
+	const mode = bashOutputMode();
+	// pi ends a non-zero exit with this line; the label shows the code, so it is not output.
+	const exit = ctx.isError ? output.match(/\s*Command exited with code (\d+)\s*$/) : null;
+	const body = exit ? output.slice(0, exit.index) : output;
+	const nonEmpty = expanded
+		? collectNonEmptyLines(body)
+		: mode === "preview"
+			? collectNonEmptyLines(body, undefined, bashCollapsedLimit())
+			: collectNonEmptyLines(body, 0);
+	clearBlinkTimer(ctx);
+	setToolStatus(ctx, ctx.isError ? "error" : "success");
+	let text = ctx.isError ? theme.fg("error", exit ? `Exit ${exit[1]}` : "Failed") : theme.fg("success", "Done");
+	text += theme.fg("muted", ` (${nonEmpty.total} lines)`);
+	if (details?.truncation?.truncated) text += theme.fg("warning", " [truncated]");
+	if (mode === "summary") return makeText(ctx.lastComponent, withBranch(text, theme));
+	if (!expanded && mode === "preview") {
+		const previewLines = nonEmpty.lines.slice(0, bashCollapsedLimit());
+		const preview = previewLines.length > 0
+			? buildPreviewText(previewLines, false, theme, bashCollapsedLimit(), nonEmpty.total, (line) => theme.fg("dim", line || " "))
+			: "";
+		const suffix = nonEmpty.total > 0 ? toolOutputDetailHint(theme, expanded) : "";
+		return makeText(ctx.lastComponent, withBranch(`${text}${suffix}${preview ? `\n${preview}` : ""}`, theme));
+	}
+	if (!expanded && mode === "opencode" && nonEmpty.total > 0) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
+	if (!expanded) return makeText(ctx.lastComponent, withBranch(text, theme));
+	const collapsed = bashCollapsedLimit();
+	if (rewrite) text += `\n${formatRtkRewriteDetails(rewrite, theme)}`;
+	text += `\n${buildPreviewText(nonEmpty.lines, true, theme, collapsed, nonEmpty.total, (line) => theme.fg("dim", line))}`;
+	return makeText(ctx.lastComponent, withBranch(text, theme));
+}
+
 // ===========================================================================
 // Extension
 // ===========================================================================
@@ -9730,7 +9927,7 @@ export default function (pi: ExtensionAPI) {
 	const TOOL_SUBCOMMANDS = [...TOOL_MODES, "group", "detail", "thinking", "intent", "status"] as const;
 	const INTENT_DESCRIPTIONS: Record<string, string> = {
 		off: "No labels on bash rows",
-		model: "The model writes a short purpose with each bash call (default; adds a field to the bash tool and a line to its instructions)",
+		model: "Render a caller-supplied displaySummary on bash rows (default; display-only, leaves the bash tool untouched)",
 		local: "Apple's on-device model writes the purpose on this Mac; nothing the model sees changes (macOS 26+, Apple silicon)",
 		status: "Show the current mode",
 	};
@@ -10267,10 +10464,45 @@ export default function (pi: ExtensionAPI) {
 		applyThemePaletteIfNeeded(ctx.ui.theme);
 	});
 
+	pi.on("tool_call", async (event, hookCtx) => {
+		if ((event as any)?.toolName !== "bash") return;
+		const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
+		const command = typeof (event as any)?.input?.command === "string" ? (event as any).input.command : "";
+		if (!toolCallId || !command) return;
+		const fileEdit = detectBashFileEdit(command);
+		if (!fileEdit) return;
+		const execCwd = hookCtx?.cwd || cwd;
+		BASH_FILE_EDIT_SNAPSHOTS.set(toolCallId, {
+			cwd: execCwd,
+			fileEdit,
+			before: snapshotBashFileEdit(execCwd, fileEdit),
+		});
+		trimOldestEntries(BASH_FILE_EDIT_SNAPSHOTS, RTK_TOOL_RECORD_LIMIT);
+	});
+
 	pi.on("tool_execution_start", async (event) => {
 		const toolName = (event as any)?.toolName;
 		if (toolName !== "bash") return;
 		trackRtkOriginalBashCommand((event as any)?.toolCallId, (event as any)?.args);
+		if (activeBashIntentMode === "local" && typeof (event as any)?.args?.command === "string") {
+			requestLocalIntent((event as any).args.command);
+		}
+	});
+
+	pi.on("tool_result", async (event) => {
+		if ((event as any)?.toolName !== "bash") return;
+		const toolCallId = typeof (event as any)?.toolCallId === "string" ? (event as any).toolCallId : "";
+		if (!toolCallId) return;
+		const snapshot = BASH_FILE_EDIT_SNAPSHOTS.get(toolCallId);
+		if (!snapshot) return;
+		BASH_FILE_EDIT_SNAPSHOTS.delete(toolCallId);
+		const baseDetails = (event as any)?.details && typeof (event as any).details === "object" ? (event as any).details : {};
+		return {
+			details: {
+				...baseDetails,
+				fileEdits: collectBashFileEdits(snapshot.cwd, snapshot.fileEdit, snapshot.before),
+			},
+		};
 	});
 
 	const cwd = process.cwd();
@@ -10365,180 +10597,11 @@ export default function (pi: ExtensionAPI) {
 			intentNoticeUi?.notify?.(message, "warning");
 		} catch { /* session ended */ }
 	};
-	const bashTool = createBashToolDefinition(cwd);
-	const getBashTool = createCwdToolResolver(cwd, bashTool, createBashToolDefinition);
-	// Read once per load: "model" changes the bash tool and the model's instructions, which are
-	// fixed when the tool registers, so every mode switch applies on the next start or /reload.
+	// Read once per load: every mode switch applies on the next start or /reload.
 	const bashIntentMode: BashIntentMode = normalizeBashIntentMode(readSettings().bashIntent);
-	const bashIntentEnabled = bashIntentMode === "model";
+	activeBashIntentMode = bashIntentMode;
 	const localIntentProblem = bashIntentMode === "local" ? localIntentUnsupportedReason() : undefined;
 	configureLocalIntents(bashIntentMode === "local" && !localIntentProblem, (message) => notifyIntentProblem(message));
-	/** The label for a bash row, from the model's argument or the local model's cache, or "". */
-	const bashIntentLabel = (args: any, ctx: any): string => {
-		if (bashIntentMode === "model") return cleanIntentLabel(args?.displaySummary);
-		if (bashIntentMode !== "local") return "";
-		const command = typeof args?.command === "string" ? args.command : "";
-		if (!command) return "";
-		// Never hash/cache partial command prefixes while tool arguments are still streaming.
-		const settled = ctx?.argsComplete === true || ctx?.executionStarted === true || ctx?.state?._bashResultSeen === true;
-		if (!settled) return "";
-		const label = localIntentFor(command);
-		if (label) return label;
-		if (ctx?.executionStarted === true) {
-			// Keep the callback stable so repeated redraws share one watcher.
-			const state = ctx.state;
-			const redraw: () => void = state ? (state._localIntentRedraw ??= () => safeInvalidate(ctx)) : () => safeInvalidate(ctx);
-			watchLocalIntent(command, redraw);
-		}
-		return "";
-	};
-	const bashParameters = {
-		...bashTool.parameters,
-		properties: {
-			...bashTool.parameters.properties,
-			displaySummary: {
-				type: "string",
-				description: "Concise user-facing purpose for this command, in the user's current language. Do not include credentials, secrets, or command output.",
-			},
-		},
-	} as typeof bashTool.parameters;
-	const bashIntentGuidelines = bashIntentEnabled
-		? [
-			...(bashTool.promptGuidelines ?? []),
-			"When calling bash, include displaySummary: a concise user-facing purpose in the user's current language. Do not include credentials, secrets, or command output.",
-		]
-		: bashTool.promptGuidelines;
-
-	pi.registerTool({
-		...bashTool,
-		promptGuidelines: bashIntentGuidelines,
-		parameters: bashIntentEnabled ? bashParameters : bashTool.parameters,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const { displaySummary: _displaySummary, ...bashParams } = params as typeof params & { displaySummary?: string };
-			const execCwd = ctx?.cwd || cwd;
-			// A command that only changes files: look at them before and after, so the row
-			// can show a diff like an edit/write row. The command itself runs unchanged.
-			const fileEdit = detectBashFileEdit(typeof bashParams.command === "string" ? bashParams.command : "");
-			// Local labels are asked for only here, when a command really runs, never on redraws.
-			if (bashIntentMode === "local" && typeof bashParams.command === "string") requestLocalIntent(bashParams.command);
-			const before = fileEdit ? snapshotBashFileEdit(execCwd, fileEdit) : undefined;
-			const result = await getBashTool(execCwd).execute(toolCallId, bashParams, signal, onUpdate, ctx);
-			if (fileEdit && before) {
-				const details = result.details && typeof result.details === "object" ? result.details : {};
-				(result as any).details = { ...details, fileEdits: collectBashFileEdits(execCwd, fileEdit, before) };
-			}
-			return result;
-		},
-		renderCall(args, theme, ctx) {
-			syncToolCallStatus(ctx);
-			syncBashDuration(ctx);
-			const rewrite = ensureRtkRewriteForContext(ctx, args);
-			const command = typeof args.command === "string" ? args.command : "";
-			// While arguments stream every delta is a new command string. Cache only settled ones.
-			const settled = ctx.argsComplete === true || ctx.executionStarted === true;
-			const presentation = settled ? cachedBashPresentation(command) : buildBashCommandPresentation(command);
-			const fileEdit = settled ? cachedBashFileEdit(command) : undefined;
-			if (fileEdit) {
-				const label = bashIntentLabel(args, ctx);
-				const commandBlock = renderBashCommandBlock(presentation, ctx.expanded === true, theme, false, Boolean(label));
-				const rowCwd = ctx.cwd ?? cwd;
-				const trailing = bashHeaderTrailing(ctx, theme);
-				const header = bashFileEditHeader(fileEdit, ctx.state?._bashFileEdits, theme, rowCwd, (path) => shortPath(rowCwd, path), toolStatusDot(ctx, theme), "");
-				const withIntent = `${header}${label ? theme.fg("text", ` — ${label}`) : ""}${trailing}`;
-				return makeText(ctx.lastComponent, commandBlock ? `${withIntent}\n${commandBlock}` : withIntent);
-			}
-			const summary = stableCallSummary(ctx, "_bashHeadline", () => presentation.headline);
-			const rtkBadge = rewrite ? theme.fg("muted", " (RTK)") : "";
-			const status = ctx?.state?._toolStatus;
-			const label = bashIntentLabel(args, ctx);
-			const showCommand = label || ctx.expanded === true || (ctx.argsComplete === true && (status === "pending" || status === "error"));
-			const commandBlock = command && showCommand ? renderBashCommandBlock(presentation, ctx.expanded === true, theme, !label, Boolean(label)) : "";
-			const headerSummary = label || (ctx.expanded === true && commandBlock ? describeBashSource(presentation) : summary);
-			const header = toolHeader(
-				"Bash",
-				`${headerSummary}${rtkBadge}`,
-				theme,
-				toolStatusDot(ctx, theme),
-				bashHeaderTrailing(ctx, theme),
-				// A label is a description, not the command: plain text, like the group sentences.
-				label ? "text" : "accent",
-			).replace(WRAP_MARK, CLIP_MARK);
-			return makeText(ctx.lastComponent, commandBlock ? `${header}\n${commandBlock}` : header);
-		},
-		renderResult(result, { expanded, isPartial }, theme, ctx) {
-			syncBashDuration(ctx, isPartial);
-			if (!isPartial && ctx.state && !ctx.state._bashResultSeen) {
-				ctx.state._bashResultSeen = true;
-				if (bashIntentMode === "local" && ctx.argsComplete !== true && ctx.executionStarted !== true) {
-					const cmd = typeof ctx.args?.command === "string" ? ctx.args.command : "";
-					if (cmd && localIntentFor(cmd)) {
-						unrefTimer(setTimeout(() => safeInvalidate(ctx), 0));
-					}
-				}
-			}
-			const details = result.details as BashToolDetails | undefined;
-			const rewrite = ensureRtkRewriteForContext(ctx, ctx.args);
-			const output = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const fileEdit = !isPartial && !ctx.isError ? cachedBashFileEdit(typeof ctx.args?.command === "string" ? ctx.args.command : "") : undefined;
-			if (fileEdit) {
-				const records = Array.isArray((details as any)?.fileEdits) ? (details as any).fileEdits as BashFileEditRecord[] : undefined;
-				if (ctx.state && ctx.state._bashFileEdits !== records) {
-					ctx.state._bashFileEdits = records;
-					// The header says Create or Write from these; draw it again (not from inside this render).
-					unrefTimer(setTimeout(() => safeInvalidate(ctx), 0));
-				}
-				const rowCwd = ctx.cwd ?? cwd;
-				const body = renderBashFileEditResult(fileEdit, records, theme, ctx, (path) => shortPath(rowCwd, path));
-				if (body) {
-					clearBlinkTimer(ctx);
-					setToolStatus(ctx, "success");
-					return body;
-				}
-			}
-			if (isPartial) {
-				const preview = collectLiveToolLines(result, expanded, ctx);
-				const running = runningPreviewBlock(result, "", expanded, theme, ctx, {
-					lines: preview.lines,
-					totalLineCount: preview.total,
-					styleLine: (line) => theme.fg("dim", line),
-					tail: true,
-				});
-				const withRewrite = expanded && rewrite
-					? [running, withBranch(formatRtkRewriteDetails(rewrite, theme), theme)].filter(Boolean).join("\n")
-					: running;
-				return makeText(ctx.lastComponent, withRewrite);
-			}
-			const mode = bashOutputMode();
-			// pi ends a non-zero exit with this line; the label shows the code, so it is not output.
-			const exit = ctx.isError ? output.match(/\s*Command exited with code (\d+)\s*$/) : null;
-			const body = exit ? output.slice(0, exit.index) : output;
-			const nonEmpty = expanded
-				? collectNonEmptyLines(body)
-				: mode === "preview"
-					? collectNonEmptyLines(body, undefined, bashCollapsedLimit())
-					: collectNonEmptyLines(body, 0);
-			clearBlinkTimer(ctx);
-			setToolStatus(ctx, ctx.isError ? "error" : "success");
-			let text = ctx.isError ? theme.fg("error", exit ? `Exit ${exit[1]}` : "Failed") : theme.fg("success", "Done");
-			text += theme.fg("muted", ` (${nonEmpty.total} lines)`);
-			if (details?.truncation?.truncated) text += theme.fg("warning", " [truncated]");
-			if (mode === "summary") return makeText(ctx.lastComponent, withBranch(text, theme));
-			if (!expanded && mode === "preview") {
-				const previewLines = nonEmpty.lines.slice(0, bashCollapsedLimit());
-				const preview = previewLines.length > 0
-					? buildPreviewText(previewLines, false, theme, bashCollapsedLimit(), nonEmpty.total, (line) => theme.fg("dim", line || " "))
-					: "";
-				const suffix = nonEmpty.total > 0 ? toolOutputDetailHint(theme, expanded) : "";
-				return makeText(ctx.lastComponent, withBranch(`${text}${suffix}${preview ? `\n${preview}` : ""}`, theme));
-			}
-			if (!expanded && mode === "opencode" && nonEmpty.total > 0) return makeText(ctx.lastComponent, withBranch(`${text}${toolOutputDetailHint(theme, expanded)}`, theme));
-			if (!expanded) return makeText(ctx.lastComponent, withBranch(text, theme));
-			const collapsed = bashCollapsedLimit();
-			if (rewrite) text += `\n${formatRtkRewriteDetails(rewrite, theme)}`;
-			text += `\n${buildPreviewText(nonEmpty.lines, true, theme, collapsed, nonEmpty.total, (line) => theme.fg("dim", line))}`;
-			return makeText(ctx.lastComponent, withBranch(text, theme));
-		},
-	});
 
 	const grepTool = createGrepTool(cwd);
 	const getGrepTool = createCwdToolResolver(cwd, grepTool, createGrepTool);
@@ -11169,6 +11232,7 @@ export default function (pi: ExtensionAPI) {
 		_clearAllBlinkContexts();
 		clearAllBashDurationContexts();
 		clearRtkRewriteState();
+		BASH_FILE_EDIT_SNAPSHOTS.clear();
 		WRITE_EXISTED_BEFORE.clear();
 		EDIT_LOCALIZED.clear();
 		clearHighlightCache();
