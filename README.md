@@ -101,11 +101,11 @@ With [pi-subagents](https://github.com/tintinweb/pi-subagents), `Agent` calls ge
 | `/cc-spinner preview` | Show the theme colors available for the spinner |
 | `/cc-spinner verb <key>`, `status <key>`, `reset` | Recolor the spinner's verb or its status text |
 
-Commands that change a setting save it to the settings file, and the change applies right away.
+Commands save preferences to the user settings file by default. If the project already overrides a preference, the command updates that project setting. Bash intent changes take effect after `/reload` or a restart.
 
 ## Settings
 
-Settings are read from `.pi/settings.json` in the project and from the agent settings file, `$PI_CODING_AGENT_DIR/settings.json` (by default `~/.pi/agent/settings.json`). The values below are the defaults.
+Add the keys you want to change at the top level of pi’s `~/.pi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json` if set). A key in the project’s `.pi/settings.json` overrides the same user-level key. Omitted settings use the extension defaults shown below.
 
 ```json
 {
